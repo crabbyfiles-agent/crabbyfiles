@@ -65,14 +65,19 @@ Guards the counts that silently stale between releases:
 - Latest-release honesty: ARCHITECTURE must state the
   latest published release as the v0.2.0 unsigned
   pre-release published 2026-12-19 (macOS arm64 +
-  x86_64). Judged by inversion over rendered segments,
-  not word lists: any segment mentioning a version,
-  release/version/build, unsigned/arch, or develop/
-  unreleased wording must match a pinned segment
-  exactly (whole segment, prefix included), segments
-  after the claim in its block must be pinned too, and
-  code/hidden/blockquote/link-title contexts never
-  satisfy the claim; anything else fails closed.
+  x86_64). Judged by positional inversion over rendered
+  segments, not word lists: every segment after the
+  claim anywhere in the doc, every segment before it in
+  its section, and every heading must match a pinned
+  segment exactly (whole segment, prefix included);
+  elsewhere any segment carrying release/version/build/
+  unsigned/arch/develop wording or a version-like token
+  (v0.1.3, bare 0.1.3, v0-1-3) must be pinned; and
+  code/comment/hidden/retracted/image-alt/link-title
+  contexts never satisfy the claim. Anything else fails
+  closed. Honest limits (spelled-out versions, framing
+  prose in an earlier section, CSS-class hiding) are
+  named at _PINNED_SEGMENT_TEXTS.
 - ARCHITECTURE action counts in every form ("(N actions",
   "Registry N actions", typed actions), standalone-app count
   (apps/*/app.toml minus the core Files app), and direct /
@@ -154,9 +159,23 @@ def read_md_bounded(path):
     """Markdown as rendered: HTML comments are not visible
     claims. A correct count parked in <!-- ... --> while the
     visible text went stale (or vanished) used to satisfy
-    every claim pin that searched the raw file."""
-    return re.sub(r"<!--.*?-->", "",
-                  read_text_bounded(path), flags=re.S)
+    every claim pin that searched the raw file. An unclosed
+    comment hides everything to EOF, as rendered. Single
+    pass with str.find: a regex rescan from every "<!--"
+    opener is quadratic on an unclosed-comment flood."""
+    text = read_text_bounded(path)
+    pieces = []
+    index = 0
+    while True:
+        start = text.find("<!--", index)
+        if start == -1:
+            pieces.append(text[index:])
+            return "".join(pieces)
+        pieces.append(text[index:start])
+        close = text.find("-->", start + 4)
+        if close == -1:
+            return "".join(pieces)
+        index = close + 3
 
 
 def read_bytes_bounded(path):
@@ -271,79 +290,343 @@ _CONFUSABLES = str.maketrans({
 })
 
 # Latest-release honesty, judged by structural inversion
-# over segments, not by vocabularies. Four review rounds
-# of finite word lists (contradiction tokens, trigger
+# over segments, not by vocabularies. Review rounds of
+# finite word lists (contradiction tokens, trigger
 # synonyms, abbreviation lists, confusable letters) each
-# leaked the same-class neighbour word. So: any rendered
-# segment mentioning a version token, release/version/
-# build wording, unsigned/arch tokens, or develop/
-# unreleased wording must match a pinned segment below
-# EXACTLY (token for token, whole segment, prefix
-# included -- "It is false that <claim>" is a different
-# segment and fails), and every segment following the
-# canonical claim in its block must be pinned too (a
-# following "It was yanked." cannot negate by pronoun).
+# leaked the same-class neighbour word, and bounding the
+# inversion to the claim's block leaked the neighbour
+# paragraph. So the judgement is positional, not lexical:
+#
+# - Every segment AFTER the canonical claim, anywhere in
+#   the doc (any paragraph, list item, heading, or table
+#   row), must match a pinned segment EXACTLY. A pronoun
+#   retraction ("It was yanked."), a signing/architecture/
+#   availability reversal, or a stacked second claim in a
+#   later block is simply an unpinned segment and fails.
+# - Every segment BEFORE the claim in the claim's section
+#   (from the nearest preceding heading, or the start of
+#   the doc when there is none) must be pinned too, and
+#   every heading anywhere must be pinned: headings and
+#   section prose are what frame the claim, so "The
+#   following statement is false." or a "Do not believe
+#   this" heading cannot frame it unjudged.
+# - Anywhere else (earlier sections), a segment is judged
+#   when it carries a trigger: release/version/build/
+#   unsigned/arch/develop/unreleased wording, or a
+#   version-like token in any spelling the tokenizer
+#   keeps together -- v-prefixed or bare dotted
+#   (v0.1.3, 0.1.3), or a hyphen/underscore/spaced
+#   numeric triple (v0-1-3) -- so the noun in
+#   "Latest download is 0.1.3." does not matter.
+# - A claim parked where a reader does not see it as the
+#   doc's assertion never satisfies the guard: fenced/
+#   indented code, blockquotes, HTML comments (closed or
+#   unclosed to EOF), pre/code/script/style/template/
+#   textarea, hidden or invisible-by-style elements
+#   (nested included), image alt text (inline, reference,
+#   collapsed, or shortcut), link destinations/titles,
+#   and retracted text (~~strikethrough~~, <del>, <s>).
+#
 # Anything else fails closed and a human updates the pin
-# deliberately in the same change that rewords the doc.
-# The canonical segment is the published record: latest
-# published release is the v0.2.0 unsigned pre-release
-# published 2026-12-19 (macOS arm64 + x86_64).
-_CANONICAL_SEGMENT = (
-    "latest", "published", "release", "is", "the",
-    "v0.2.0", "unsigned", "pre", "release", "published",
-    "2026", "12", "19", "macos", "arm64", "x86", "64")
-_PINNED_SEGMENTS = frozenset((
-    _CANONICAL_SEGMENT,
-    # Segments after the canonical claim in its paragraph.
-    ("unsigned", "unnotarized"),
-    ("historical", "2026", "12", "16", "snapshot",
-     "superseded", "not", "a", "current", "count", "528k",
-     "lines", "of", "rust", "2", "878", "tests", "green"),
-    ("the", "296", "components", "53", "280", "planning",
-     "sub", "tasks", "figure", "is", "likewise", "a",
-     "superseded", "historical", "scope", "denominator",
-     "not", "a", "current", "plan", "count", "or", "a",
-     "completion", "claim"),
-    ("windows", "runs", "on", "real", "hardware"),
-    ("macos", "runs", "in", "ci", "on", "apple",
-     "silicon"),
-    ("live", "detail"),
-    # Other triggered segments elsewhere in ARCHITECTURE.
-    ("neither", "is", "built", "by", "the", "app",
-     "build", "or", "shipped"),
-    ("build", "scripts", "no", "ui", "frameworks",
-     "webview"),
-    ("62", "in", "the", "default", "shipped", "tree",
-     "is", "named", "at", "its", "exact", "version",
-     "in", "the", "ci", "allowlist", "and", "covered",
-     "by", "in", "the", "same", "workflow"),
-    ("binary", "size", "single", "file", "small",
-     "11.8", "mib", "release", "explorer", "binary",
-     "12", "342", "232", "b"),
-    ("unsigned", "via"),
-    ("code", "signing", "store", "packaging", "license",
-     "unsigned", "builds"),
-))
+# deliberately in the same change that rewords the doc;
+# that includes edits to the status table after the
+# claim, which is the price of judging the whole tail.
+# Honest limits: a spelled-out version ("zero point one
+# point three") and a bare hyphenated triple (0-1-3,
+# token-identical to a date plus a count) carry no
+# version-like token and are judged only positionally
+# (after the claim / in its section); framing prose in
+# an earlier section,
+# separated from the claim by a heading, is judged only
+# when triggered (the heading itself is always pinned);
+# hiding via a CSS class is not judged (no stylesheet is
+# read), only inline style/hidden/aria-hidden; and
+# single-tilde strikethrough is not GFM and is read as
+# literal text. The canonical segment is the published
+# record: latest published release is the v0.2.0 unsigned
+# pre-release published 2026-12-19 (macOS arm64 + x86_64).
+_CANONICAL_SEGMENT = tuple(
+    "latest published release is the v0.2.0 unsigned pre "
+    "release published 2026 12 19 macos arm64 x86 64"
+    .split())
+_PINNED_SEGMENT_TEXTS = (
+    # Triggered segments elsewhere in ARCHITECTURE.
+    "neither is built by the app build or shipped",
+    "build scripts no ui frameworks webview",
+    ("62 in the default shipped tree is named at its exact "
+     "version in the ci allowlist and covered by in the "
+     "same workflow"),
+    ("binary size single file small 11.8 mib release "
+     "explorer binary 12 342 232 b"),
+    # Every heading (headings frame what follows).
+    "architecture",
+    "crate map",
+    "engine shared by explorer suite and shell",
+    "explorer",
+    "suite apps",
+    "shell layer and system surfaces",
+    "system tools",
+    "agent native semantic api",
+    "dependency policy",
+    "budgets",
+    "current status honest",
+    # Pre-claim segments in the claim's section.
+    ("workspace 52 crates 51 workspace quarantined tls "
+     "rustls 3 241 screenshots in agent registry at 1295 "
+     "typed actions asserted by the bus host ttev "
+     "registries facade catalog pin 1 318 descriptors "
+     "unreconciled neither figure settled 1292 measured "
+     "recount 2026 12 19 integrator landing 1 2026 12 22 1 "
+     "2026 12 22"),
+    "catalog pin test in",
+    "green",
+    # Every segment after the canonical claim, anywhere
+    # in the doc (status paragraph, table, closing lines).
+    "unsigned unnotarized",
+    ("historical 2026 12 16 snapshot superseded not a "
+     "current count 528k lines of rust 2 878 tests green"),
+    ("the 296 components 53 280 planning sub tasks figure "
+     "is likewise a superseded historical scope "
+     "denominator not a current plan count or a completion "
+     "claim"),
+    "windows runs on real hardware",
+    "macos runs in ci on apple silicon",
+    "live detail",
+    "area status",
+    ("linux x11 app window input clipboard xdnd drag out "
+     "working screenshot simulated input verified"),
+    ("explorer features 4 views dual pane ops queue "
+     "terminal settings wizard tags shelf git badges "
+     "properties implemented in app core vm verified"),
+    ("search persistent index content search collections "
+     "working"),
+    "home root only no ocr no live watching",
+    ("archives zip tar gzip xz bzip2 zstd 7z rar5 stored "
+     "browse compress extract in app"),
+    "rar compressed entries unsupported",
+    ("nearby sharing mdns pin qr noise encrypted trusted "
+     "devices localhost e2e unit tested"),
+    "real two device lan test pending udp blocked in vm",
+    "network smb2 3 webdav ftp sftp ssh http s tls 1.3 x",
+    "509 chains implemented",
+    ("sftp verified vs real openssh sshd smb signing cmac "
+     "gmac hmac 3.1.1 preauth smb3 encryption ccm gcm mock "
+     "e2e ms vectors https openssl e2e"),
+    "smb kerberos aes 256 nfs pending",
+    ("windows win32 backend shell integration runs on real "
+     "windows 11 hardware views preview quick look context "
+     "menus gpu compositing verified"),
+    ("double click single instance title flat 33 mb "
+     "working set proven in windows ci"),
+    "large profile indexer ram retest pending",
+    "thumbnail preview com dll ships with installer zip",
+    ("preview handler implemented ipreviewhandler "
+     "iinitializewithstream file iobjectwithsite "
+     "iolewindow visuals not yet verified on real windows"),
+    ("embedded terminal uses conpty dynamically loaded 10 "
+     "1809 with powershell by default windows powershell "
+     "cmd also not yet real hardware verified"),
+    ("wayland client shm input data device mock compositor "
+     "verified"),
+    "real compositor untested",
+    "no fractional scaling ime",
+    ("text shaping bidi fallback variable fonts "
+     "implemented"),
+    "indic arabic typographic completeness ime pending",
+    "gpu vulkan vulkan quad compositing of the full ui",
+    "gpu compositing verified on real windows iris xe",
+    "cpu painter is the always works fallback",
+    "no direct3d backend yet",
+    "accessibility at spi runtime server",
+    "orca verification windows uia pending",
+    ("i18n rtl wasm plugins 7 languages main chrome rtl "
+     "mirroring"),
+    "sandboxed plugin runtime live verified",
+    ("updates crash session signed update mechanism no "
+     "server yet crash log session restore"),
+    ("android companion kotlin skeleton source only never "
+     "compiled"),
+    ("macos cocoa backend runs in ci on apple silicon full "
+     "tests gui smoke"),
+    "unsigned via",
+    "real mac retina gatekeeper finder checks pending",
+    "suite apps 18 standalone apps",
+    ("19 core apps including files see crate map in tree "
+     "on shared engine screenshot verified light dark "
+     "glass"),
+    ("depth varies by app not yet a daily driver suite on "
+     "real hardware"),
+    ("shell layer settings control panel in tree taskbar "
+     "launcher notifications quick settings search widgets "
+     "wm lock login previews"),
+    ("vm screenshot verified not a replacement session on "
+     "real hardware yet"),
+    ("agent semantic api registry count unreconciled "
+     "facade pin 1 318 descriptors"),
+    ("bus host ttev assert 1295 typed actions deny by "
+     "default host sessions confirmation tokens mcp ipc "
+     "audit undo"),
+    "security findings tracked there",
+    ("distro spin installer debian live iso prototype qemu "
+     "boot test wired in ci manual dispatch with no green "
+     "run observed yet"),
+    ("installer prototype is dry run only never writes "
+     "disks"),
+    ("compatibility proton wine vm detection dry run "
+     "launch seamless vm plans"),
+    "no real proton wine vm launch verified yet",
+    ("rust kernel quarantined research excluded from "
+     "workspace"),
+    "long term not a shipped os",
+    "code signing store packaging license unsigned builds",
+    "signing undecided pending",
+    "live status",
+    "plan",
+    "spec",
+)
+_PINNED_SEGMENTS = frozenset(
+    [_CANONICAL_SEGMENT]
+    + [tuple(text.split()) for text in _PINNED_SEGMENT_TEXTS])
 _SEGMENT_TRIGGERS = frozenset((
     "release", "releases", "version", "versions",
     "build", "builds", "unsigned", "arm64", "x86",
     "unreleased"))
-_VERSION_TOKEN = re.compile(r"v\d+(?:\.\d+)+")
+# A version-like token triggers judgement whatever noun
+# carries it: v-prefixed dotted (v0.1.3, v0.2), or bare
+# dotted with at least three components (0.1.3; a bare
+# two-component decimal like 11.8 is a measurement, not
+# a version claim). The hyphenated/spaced triple form is
+# judged on the token sequence in _segment_triggered.
+_VERSION_TOKEN = re.compile(
+    r"(?:v\d+(?:\.\d+)+|\d+(?:\.\d+){2,})")
+
+
+def _segment_triggered(segment):
+    for index, token in enumerate(segment):
+        if token in _SEGMENT_TRIGGERS \
+                or token.startswith("develop") \
+                or _VERSION_TOKEN.fullmatch(token):
+            return True
+        # Hyphen/underscore/spaced version triple
+        # (v0-1-3): a v-prefixed short numeric token
+        # followed by two short numeric tokens. The bare
+        # form (0-1-3) is not judged on tokens alone: a
+        # date followed by a count (2026 12 14, 12 direct)
+        # and a grouped byte count (19 484 784) are the
+        # same token shape in the real doc, so bare
+        # triples would false-positive on honest prose;
+        # they are a named residual, judged only
+        # positionally like spelled-out versions.
+        if index + 2 < len(segment) \
+                and token.startswith("v") \
+                and token[1:].isdigit() \
+                and len(token) <= 3 \
+                and segment[index + 1].isdigit() \
+                and len(segment[index + 1]) <= 3 \
+                and segment[index + 2].isdigit() \
+                and len(segment[index + 2]) <= 3:
+            return True
+    return False
+
+
+_SUPPRESSED_TAGS = frozenset((
+    "pre", "code", "script", "style", "template",
+    "textarea", "del", "s"))
+_VOID_TAGS = frozenset((
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track",
+    "wbr"))
+# Bounds that keep the stripping scan linear: a construct
+# whose closer is not found inside its window counts as
+# unclosed, and past a small count of those the scan
+# fails closed instead of rescanning from every opener
+# (the regex version was quadratic on "<a" / "[" floods).
+_MAX_UNCLOSED_CONSTRUCTS = 32
+_MAX_BRACKET_SPAN = 2000
+_MAX_INLINE_SPAN = 8192
+_SPECIAL_CONSTRUCT = re.compile(
+    r"<!--|~~|!\[|\[|`+|</?[a-zA-Z]")
+
+
+def _style_invisible(style):
+    """Judge an inline style generically, declaration by
+    declaration, instead of enumerating spellings: any
+    property/value pair that makes text not render."""
+    for declaration in style.split(";"):
+        prop, sep, value = declaration.partition(":")
+        if not sep:
+            continue
+        prop = prop.strip().lower()
+        value = value.strip().lower()
+        if value.endswith("!important"):
+            value = value[:-len("!important")].strip()
+        if prop == "display" and value == "none":
+            return True
+        if prop in ("visibility", "content-visibility") \
+                and value in ("hidden", "collapse"):
+            return True
+        if prop == "opacity":
+            try:
+                if float(value.rstrip("%")) == 0:
+                    return True
+            except ValueError:
+                pass
+        if prop == "color" and (
+                value == "transparent"
+                or re.fullmatch(
+                    r"rgba\([^)]*,\s*0(?:\.0+)?\s*\)", value)
+                or (re.fullmatch(r"#[0-9a-f]{8}", value)
+                    and value.endswith("00"))):
+            return True
+        if prop == "font-size" and re.fullmatch(
+                r"0(?:\.0+)?(?:px|em|rem|%|pt|pc|in|cm|mm"
+                r"|vh|vw|ch|ex)?", value):
+            return True
+    return False
+
+
+def _tag_invisible(name, attrs):
+    if name in _SUPPRESSED_TAGS:
+        return True
+    if re.search(r"aria-hidden\s*=\s*[\"']?true\b",
+                 attrs, re.I):
+        return True
+    style = re.search(
+        r"(?<![-\w])style\s*=\s*"
+        r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+        attrs, re.I)
+    if style and _style_invisible(next(
+            group for group in style.groups()
+            if group is not None)):
+        return True
+    # The hidden attribute, searched outside quoted
+    # values so title="hidden" does not suppress.
+    unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", attrs)
+    return bool(re.search(r"(?<![-\w])hidden(?![-\w])",
+                          unquoted, re.I))
 
 
 def _strip_nonvisible_contexts(text):
     """Remove contexts that are not the doc's visible
     assertion before tokenizing: fenced code (backtick
     or tilde, closed or unclosed to EOF), indented code,
-    blockquotes, link-reference definitions, <pre>/<code>/
-    <script>/<style>/<template>/<textarea> and hidden
-    elements (hidden attribute, aria-hidden, display:none,
-    visibility:hidden; unclosed runs to EOF), inline code
+    blockquotes, link-reference definitions, HTML
+    comments (unclosed runs to EOF), suppressed elements
+    (pre/code/script/style/template/textarea, retracted
+    del/s, and hidden/invisible-by-style elements, nested
+    included; unclosed runs to EOF), inline code
     (including an unclosed backtick to end of line),
-    images, and link destinations/titles (link text
-    stays). Remaining HTML tags are stripped with no
-    replacement, so devel<b>op</b>ment reads as the one
-    word a reader sees."""
+    strikethrough, images in every form (alt text is not
+    an assertion), and link destinations/titles (link
+    text stays). Remaining HTML tags are stripped with
+    no replacement, so devel<b>op</b>ment reads as the
+    one word a reader sees.
+
+    Single left-to-right pass: each construct is consumed
+    once, closer searches are window-bounded, and a flood
+    of unclosed constructs fails closed (ValueError)
+    past a small count instead of rescanning to EOF from
+    every opener."""
     out = []
     fence = None
     prev_blank = True
@@ -370,29 +653,140 @@ def _strip_nonvisible_contexts(text):
         out.append(line)
         prev_blank = not line.strip()
     text = "\n".join(out)
-    text = re.sub(
-        r"<(pre|code|script|style|template|textarea)\b"
-        r"[^>]*>.*?(?:</\1\s*>|\Z)", " ", text,
-        flags=re.S | re.I)
-    text = re.sub(
-        r"<([a-z][\w-]*)\b[^>]*(?:\bhidden\b"
-        r"|aria-hidden\s*=\s*[\"']?true"
-        r"|style\s*=\s*[\"'][^\"']*"
-        r"(?:display\s*:\s*none|visibility\s*:\s*hidden))"
-        r"[^>]*>.*?(?:</\1\s*>|\Z)", " ", text,
-        flags=re.S | re.I)
-    text = re.sub(r"``.*?``", " ", text, flags=re.S)
-    text = re.sub(r"`[^`]*`", " ", text)
-    text = re.sub(r"`[^`\n]*$", " ", text, flags=re.M)
-    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
-    text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
-    return re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+
+    rendered = []
+    stack = []  # suppressed element names, outermost first
+    unclosed = 0
+
+    def emit(chunk):
+        if not stack:
+            rendered.append(chunk)
+
+    def count_unclosed():
+        nonlocal unclosed
+        unclosed += 1
+        if unclosed > _MAX_UNCLOSED_CONSTRUCTS:
+            raise ValueError(
+                "more than "
+                f"{_MAX_UNCLOSED_CONSTRUCTS} unclosed "
+                "markdown/HTML constructs; failing closed")
+
+    index = 0
+    end_of_text = len(text)
+    while index < end_of_text:
+        match = _SPECIAL_CONSTRUCT.search(text, index)
+        if match is None:
+            emit(text[index:])
+            break
+        emit(text[index:match.start()])
+        index = match.start()
+        token = match.group(0)
+        if token == "<!--":
+            close = text.find("-->", index + 4)
+            # An unclosed comment hides everything to EOF.
+            index = end_of_text if close == -1 else close + 3
+            emit(" ")
+        elif token == "~~":
+            close = text.find(
+                "~~", index + 2, index + 2 + _MAX_INLINE_SPAN)
+            if close == -1:
+                count_unclosed()
+                emit(token)
+                index += 2
+            else:
+                emit(" ")
+                index = close + 2
+        elif token.startswith("`"):
+            run = len(token)
+            close = text.find(
+                "`" * run, index + run,
+                index + run + _MAX_INLINE_SPAN)
+            if close == -1:
+                # Unclosed backtick: code to end of line.
+                newline = text.find("\n", index)
+                index = end_of_text if newline == -1 \
+                    else newline
+            else:
+                index = close + run
+            emit(" ")
+        elif token in ("![", "["):
+            image = token == "!["
+            start = index + len(token)
+            close = text.find(
+                "]", start, start + _MAX_BRACKET_SPAN)
+            if close == -1:
+                count_unclosed()
+                emit(token)
+                index = start
+                continue
+            inner = text[start:close]
+            after = close + 1
+            if after < end_of_text and text[after] == "(":
+                dest_end = text.find(
+                    ")", after + 1,
+                    after + 1 + _MAX_BRACKET_SPAN)
+                if dest_end == -1:
+                    count_unclosed()
+                    emit(" " if image else inner)
+                    index = after
+                    continue
+                after = dest_end + 1
+            elif after < end_of_text and text[after] == "[":
+                ref_end = text.find(
+                    "]", after + 1,
+                    after + 1 + _MAX_BRACKET_SPAN)
+                if ref_end == -1:
+                    count_unclosed()
+                    emit(" " if image else inner)
+                    index = after
+                    continue
+                after = ref_end + 1
+            # Inline, reference, collapsed, and shortcut
+            # forms all land here: image alt is dropped,
+            # link text stays.
+            emit(" " if image else inner)
+            index = after
+        else:  # an HTML tag, opening or closing
+            close = text.find(">", index + 1)
+            if close == -1:
+                # No tag can close in the remainder; it is
+                # literal text, emitted in one piece.
+                emit(text[index:])
+                break
+            raw = text[index + 1:close]
+            index = close + 1
+            closing = raw.startswith("/")
+            body = raw[1:] if closing else raw
+            name_match = re.match(r"[a-zA-Z][\w-]*", body)
+            name = name_match.group(0).lower()
+            if closing:
+                if name in stack:
+                    # Pop up to and including the match, so
+                    # a mismatched inner element cannot keep
+                    # later text suppressed, and an inner
+                    # close cannot unsuppress the outer.
+                    while stack.pop() != name:
+                        pass
+            elif stack:
+                # Nested inside a suppressed element: track
+                # it so its close does not end suppression.
+                # A self-closing slash on a non-void element
+                # is ignored by HTML parsers, so it is
+                # ignored here too.
+                if name not in _VOID_TAGS:
+                    stack.append(name)
+            elif _tag_invisible(name, body[name_match.end():]):
+                emit(" ")
+                if name not in _VOID_TAGS:
+                    stack.append(name)
+            # A visible tag is dropped with no replacement.
+    return "".join(rendered)
 
 
 def _rendered_blocks(text):
-    """Blocks (paragraphs, headings, table rows, list
-    items) of token-tuple segments, as rendered.
+    """(is_heading, segments) blocks (paragraphs, headings,
+    table rows, list items) of token-tuple segments, as
+    rendered.
 
     HTML entities decoded, NFKC-folded, format (Cf) and
     combining-mark/variation-selector (Mn/Me) characters
@@ -420,7 +814,7 @@ def _rendered_blocks(text):
     blocks = []
     paragraph = []
 
-    def flush():
+    def flush(is_heading=False):
         if not paragraph:
             return
         segments = []
@@ -433,7 +827,7 @@ def _rendered_blocks(text):
             if tokens:
                 segments.append(tokens)
         if segments:
-            blocks.append(segments)
+            blocks.append((is_heading, segments))
         paragraph.clear()
 
     for line in text.splitlines():
@@ -444,7 +838,8 @@ def _rendered_blocks(text):
                 r"(?:[-*+]|\d+[.)])\s", stripped):
             flush()
             paragraph.append(line)
-            flush()
+            flush(is_heading=bool(
+                re.match(r"#{1,6}(?:\s|$)", stripped)))
         else:
             paragraph.append(line)
     flush()
@@ -453,59 +848,64 @@ def _rendered_blocks(text):
 
 def latest_release_problems(root):
     """ARCHITECTURE latest-published-release claim vs the
-    published record (see _PINNED_SEGMENTS). Single pass
-    over segments: each segment is judged once, whole,
-    against the pin set; work is linear in doc size and
-    reported problems are capped, so a segment repeating
-    a trigger thousands of times cannot flood or stall
-    the checker. A missing canonical claim fails; when
-    offending segments already explain the absence they
-    are the report (one problem per offending segment)."""
+    published record (see _PINNED_SEGMENT_TEXTS). Single
+    pass over segments, each judged once, whole, against
+    the pin set when its position or trigger calls for
+    judgement; work is linear in doc size and reported
+    problems are capped, so a flood cannot stall or
+    flood the checker. A missing canonical claim fails;
+    when offending segments already explain the absence
+    they are the report (one problem per segment)."""
     path = root / "docs/ARCHITECTURE.md"
     if not path.exists():
         return []
+    try:
+        blocks = _rendered_blocks(read_md_bounded(path))
+    except ValueError as error:
+        return [f"ARCHITECTURE latest-release guard: {error}"]
+    flat = [(is_heading, segment)
+            for is_heading, segments in blocks
+            for segment in segments]
+    canonical_at = next(
+        (i for i, (_, segment) in enumerate(flat)
+         if segment == _CANONICAL_SEGMENT), None)
+    # The claim's section starts at the nearest preceding
+    # heading (inclusive), or at the doc start when the
+    # claim precedes every heading.
+    section_start = 0
+    if canonical_at is not None:
+        for i in range(canonical_at, -1, -1):
+            if flat[i][0]:
+                section_start = i
+                break
     problems = []
     offending = 0
-    canonical_found = False
-    for block in _rendered_blocks(read_md_bounded(path)):
-        tail_judged = set()
-        for index, segment in enumerate(block):
-            if index in tail_judged:
-                continue
-            if segment == _CANONICAL_SEGMENT:
-                canonical_found = True
-                for tail_index in range(index + 1,
-                                        len(block)):
-                    tail_judged.add(tail_index)
-                    tail = block[tail_index]
-                    if tail not in _PINNED_SEGMENTS:
-                        offending += 1
-                        if len(problems) < 20:
-                            problems.append(
-                                "ARCHITECTURE segment after "
-                                "the latest-release claim is "
-                                "not pinned: "
-                                + repr(" ".join(tail)[:100]))
-                continue
-            if segment in _PINNED_SEGMENTS:
-                continue
-            if any(tok in _SEGMENT_TRIGGERS
-                   or tok.startswith("develop")
-                   or _VERSION_TOKEN.fullmatch(tok)
-                   for tok in segment):
-                offending += 1
-                if len(problems) < 20:
-                    problems.append(
-                        "ARCHITECTURE release/version/"
-                        "build/unsigned/arch/develop "
-                        "segment is not the pinned "
-                        "canonical or historical segment: "
-                        + repr(" ".join(segment)[:100]))
+    for i, (is_heading, segment) in enumerate(flat):
+        if segment in _PINNED_SEGMENTS:
+            continue
+        if canonical_at is not None and i > canonical_at:
+            where = "after the latest-release claim"
+        elif canonical_at is not None \
+                and section_start <= i < canonical_at:
+            where = "before the latest-release claim " \
+                    "in its section"
+        elif is_heading:
+            where = "heading"
+        elif _segment_triggered(segment):
+            where = "release/version/build/unsigned/arch/" \
+                    "develop segment"
+        else:
+            continue
+        offending += 1
+        if len(problems) < 20:
+            problems.append(
+                f"ARCHITECTURE {where} is not pinned: "
+                + repr(" ".join(segment)[:100]))
     if offending > len(problems):
         problems.append(
             f"ARCHITECTURE has {offending} unpinned "
             "release segments in total (first 20 shown)")
-    if not canonical_found and not offending:
+    if canonical_at is None and not offending:
         problems.append(
             "ARCHITECTURE makes no latest published "
             "release claim (expected the v0.2.0 unsigned "
@@ -2559,6 +2959,81 @@ def self_test():
                 parked)
             problems = latest_release_problems(honesty)
             assert problems, parked
+        # Positional neighbours (review round 6): the
+        # tail judgement does not stop at a block
+        # boundary, negation framing before the claim is
+        # judged, and a bare version-like token triggers
+        # judgement whatever noun carries it. The bare-
+        # version cases sit in an earlier section under
+        # a pinned heading, so the trigger -- not the
+        # position -- is what fails them.
+        for mutation in (
+                correct_claim + ".\n\nIt was yanked.\n",
+                correct_claim + ".\n\n- It was yanked.\n",
+                correct_claim + ".\n\n## It was yanked\n",
+                correct_claim
+                + ".\n\nIt is signed and notarized.\n",
+                correct_claim + ".\n\nApple Silicon only; "
+                "Intel Macs are not supported.\n",
+                correct_claim + ".\n\nIt is forthcoming "
+                "and not yet available.\n",
+                "The following statement is false.\n\n"
+                + correct_claim + ".\n",
+                "The following statement is false. "
+                + correct_claim + ".\n",
+                "## Do not believe this\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nLatest download is 0.1.3.\n\n"
+                "## Current status (honest)\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nCurrent package is 0.1.3.\n\n"
+                "## Current status (honest)\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nNewest installer is 0.1.3.\n\n"
+                "## Current status (honest)\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nLatest offering is 0.1.3.\n\n"
+                "## Current status (honest)\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nThe current distribution is "
+                "0.1.3.\n\n## Current status (honest)\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nLatest binary is 0.1.3.\n\n"
+                "## Current status (honest)\n\n"
+                + correct_claim + ".\n",
+                "## Budgets\n\nLatest download is "
+                "v0-1-3.\n\n## Current status (honest)\n\n"
+                + correct_claim + ".\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                mutation)
+            problems = latest_release_problems(honesty)
+            assert problems, mutation
+        # Parked/retracted neighbours: an unclosed
+        # comment, reference/collapsed/shortcut image
+        # alt, a nested hidden element, invisible-by-
+        # style spans, and struck-through claims are not
+        # the doc's assertion.
+        for parked in (
+                "<!-- " + correct_claim + "\n",
+                "![" + correct_claim + "][img]\n\n"
+                "[img]: x.png\n",
+                "![" + correct_claim + "][]\n",
+                "![" + correct_claim + "]\n",
+                "<div hidden><div>note</div>"
+                + correct_claim + "</div>\n",
+                '<span style="color:transparent">'
+                + correct_claim + "</span>\n",
+                '<span style="font-size:0">'
+                + correct_claim + "</span>\n",
+                '<span style="opacity:0">'
+                + correct_claim + "</span>\n",
+                "~~" + correct_claim + "~~\n",
+                "<del>" + correct_claim + "</del>\n",
+                "<s>" + correct_claim + "</s>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
         # Perf guard: one segment repeating a trigger
         # thousands of times is judged in a single pass
         # (the previous per-trigger rescan was quadratic:
@@ -2570,6 +3045,24 @@ def self_test():
         problems = latest_release_problems(honesty)
         elapsed = time.monotonic() - started
         assert problems and elapsed < 5, (problems, elapsed)
+        # Stripping-stage floods: unclosed-construct
+        # repeats used to rescan to EOF from every opener
+        # in the stripping regexes ("<a" x8,000 was ~3.3s
+        # and quadratic). The single-pass scan bounds
+        # closer searches and fails closed past a small
+        # count of unclosed constructs.
+        for payload in ("<a" * 8000, "[" * 8000,
+                        "![a](" * 8000, "<!--" * 8000):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                correct_claim + ".\n\n" + payload + "\n")
+            started = time.monotonic()
+            problems = latest_release_problems(honesty)
+            elapsed = time.monotonic() - started
+            # "<!--" to EOF is invisible and the claim
+            # stands; the rest fail closed. All are fast.
+            assert elapsed < 5, (payload[:10], elapsed)
+            if not payload.startswith("<!--"):
+                assert problems, payload[:10]
         download = (
             "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
             " `crabbyfiles-linux-x86_64.zip`"
