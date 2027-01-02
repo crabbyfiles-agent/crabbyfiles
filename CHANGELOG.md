@@ -27,10 +27,12 @@ AI-assisted. No new dependencies.
   (payload zeroed on every rewrite); when the header must
   grow or shrink the File Properties size field is patched.
   Signed (Digital Signature), DRM-encrypted, broadcast,
-  duplicate-tag-object, size-lying, truncated and
-  marker-offset-unsafe files refuse rewrites by name;
-  reads still work. Privacy strip removes the tag/branding/
-  script/marker objects (all-tags), the comment
+  duplicate-tag-object, size-lying, truncated,
+  marker-offset-unsafe and non-canonical-tag-object files
+  refuse rewrites by name (all-tags strip drops the
+  non-canonical copies instead); reads still work. Privacy
+  strip removes the tag/branding/script/marker objects
+  from either child list (all-tags), the comment
   (comments), or `WM/Picture` (EXIF). Preview surfaces ASF
   kind/duration/stream facts plus the tag fields, and the
   preview handler routes ASF by stream type. VM tests only;

@@ -41,15 +41,18 @@
 //! file size that disagrees with the actual length, a
 //! missing or truncated Data Object, malformed tag objects
 //! (descriptor counts, name/value lengths or trailing bytes
-//! that do not add up), and a Marker object when the header
-//! size would change (marker offsets cannot be re-based
-//! honestly). Reads stay available for signed/encrypted
-//! files and take the first duplicate.
+//! that do not add up), a nested Header Extension, a known
+//! tag object outside its canonical child list (all-tags
+//! strip drops those copies instead), and a Marker object
+//! when the header size would change (marker offsets cannot
+//! be re-based honestly). Reads stay available for
+//! signed/encrypted files and take the first duplicate.
 //!
 //! Privacy strip: all-tags removes the Content Description,
 //! Extended Content Description, Metadata, Metadata
 //! Library, Content Branding, Script Command and Marker
-//! objects and zeroes padding; comments strip clears the
+//! objects from either child list and zeroes padding;
+//! comments strip clears the
 //! description and drops comment-named records in every
 //! object; EXIF strip drops `WM/Picture` records (the only
 //! place EXIF-bearing image bytes hide in ASF). Strip is
@@ -66,6 +69,11 @@ use crate::properties::{
 const MAX_OBJECTS: usize = 4096;
 /// Cap on descriptors/records parsed in one tag object.
 const MAX_RECORDS: usize = 65_535;
+/// Cap on Metadata / Metadata Library records parsed across
+/// every such object in one rewrite validation. The
+/// per-object cap alone would let thousands of extension
+/// objects multiply the retained record set.
+const MAX_TOTAL_METADATA_RECORDS: usize = 65_535;
 /// Longest attribute name decoded for classification.
 /// Longer names are preserved raw and never match a field.
 const MAX_NAME_BYTES: usize = 512;
@@ -528,13 +536,24 @@ enum NameKind {
     LegacyTrack,
 }
 
+/// The name another reader can surface: a leading BOM is
+/// not part of the attribute name, and a C-string reader
+/// stops at an interior NUL. Judging the raw decoded name
+/// would let `WM/Picture\0junk` survive a privacy strip
+/// while such a reader still sees the picture record.
+fn normalized_name(name: &str) -> &str {
+    let name = name.trim_start_matches('\u{feff}');
+    let name = name.split('\0').next().unwrap_or(name);
+    name.trim()
+}
+
 fn classify_name(name: &str) -> Option<(TagField, NameKind)> {
     // Attribute names are case-insensitive in practice;
     // encoders disagree on casing (ffmpeg writes lowercase).
-    let lower = name.to_ascii_lowercase();
+    let lower = normalized_name(name).to_ascii_lowercase();
     Some(match lower.as_str() {
         "title" | "wm/title" => (TagField::Title, NameKind::Alias),
-        "author" | "artist" | "wm/author" => (TagField::Artist, NameKind::Alias),
+        "author" | "artist" | "wm/author" | "wm/artist" => (TagField::Artist, NameKind::Alias),
         "wm/albumartist" => (TagField::Artist, NameKind::AlbumArtist),
         "wm/albumtitle" => (TagField::Album, NameKind::Canonical),
         "album" | "wm/album" => (TagField::Album, NameKind::Alias),
@@ -548,7 +567,7 @@ fn classify_name(name: &str) -> Option<(TagField, NameKind)> {
         "wm/genreid" => (TagField::Genre, NameKind::GenreId),
         "wm/composer" => (TagField::Composer, NameKind::Canonical),
         "composer" => (TagField::Composer, NameKind::Alias),
-        "description" | "comment" | "wm/comment" | "wm/comments" => {
+        "description" | "comment" | "wm/description" | "wm/comment" | "wm/comments" => {
             (TagField::Comment, NameKind::Alias)
         }
         _ => return None,
@@ -570,7 +589,7 @@ fn canonical_name(field: TagField) -> Option<&'static str> {
 }
 
 fn is_picture_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("WM/Picture")
+    normalized_name(name).eq_ignore_ascii_case("WM/Picture")
 }
 
 /// One attribute record, located by byte range so untouched
@@ -580,9 +599,14 @@ fn is_picture_name(name: &str) -> bool {
 struct Record {
     start: usize,
     end: usize,
-    /// Decoded name, `None` when too long to classify (such
-    /// records are always preserved untouched).
-    name: Option<String>,
+    /// Field classification judged once at parse time from
+    /// the decoded name (`None` when the name is too long to
+    /// classify; such records are preserved untouched), so
+    /// field collection and strip filters never re-lowercase
+    /// every name for every field.
+    classified: Option<(TagField, NameKind)>,
+    /// `WM/Picture` judgement, likewise made once.
+    picture: bool,
     value_type: u16,
     value_start: usize,
     value_len: usize,
@@ -593,7 +617,7 @@ struct Record {
 
 impl Record {
     fn classified(&self) -> Option<(TagField, NameKind)> {
-        self.name.as_deref().and_then(classify_name)
+        self.classified
     }
     /// Decoded field value, when the record carries text or
     /// a number this editor understands. Binary/bool/GUID
@@ -660,11 +684,14 @@ fn parse_ecd_records(data: &[u8], obj: &ObjRef, strict: bool) -> PropertiesResul
             } else {
                 None
             };
+            let classified = name.as_deref().and_then(classify_name);
+            let picture = name.as_deref().map(is_picture_name).unwrap_or(false);
             pos = record_end;
             Some(Record {
                 start: record_start,
                 end: record_end,
-                name,
+                classified,
+                picture,
                 value_type,
                 value_start,
                 value_len,
@@ -733,11 +760,14 @@ fn parse_metadata_records(
             } else {
                 None
             };
+            let classified = name.as_deref().and_then(classify_name);
+            let picture = name.as_deref().map(is_picture_name).unwrap_or(false);
             pos = record_end;
             Some(Record {
                 start: record_start,
                 end: record_end,
-                name,
+                classified,
+                picture,
                 value_type,
                 value_start,
                 value_len,
@@ -1073,7 +1103,48 @@ struct Validated {
     metadata: Vec<(usize, ObjRef, Vec<Record>)>,
 }
 
-fn validate_rewrite(data: &[u8], parsed: &Parsed) -> PropertiesResult<Validated> {
+/// Display name for every object a privacy strip owns,
+/// wherever it sits. `None` for structural/unknown objects.
+fn tag_object_name(guid: &[u8; 16]) -> Option<&'static str> {
+    Some(match *guid {
+        GUID_CONTENT_DESCRIPTION => "Content Description",
+        GUID_EXTENDED_CONTENT_DESCRIPTION => "Extended Content Description",
+        GUID_METADATA => "Metadata",
+        GUID_METADATA_LIBRARY => "Metadata Library",
+        GUID_CONTENT_BRANDING => "Content Branding",
+        GUID_SCRIPT_COMMAND => "Script Command",
+        GUID_MARKER => "Marker",
+        _ => return None,
+    })
+}
+
+/// Whether a known tag object sits in the child list the
+/// ASF structure assigns it: Content Description, Extended
+/// Content Description, Content Branding, Script Command
+/// and Marker at header top level; Metadata and Metadata
+/// Library inside the Header Extension.
+fn tag_object_canonical(guid: &[u8; 16], in_extension: bool) -> bool {
+    match *guid {
+        GUID_METADATA | GUID_METADATA_LIBRARY => in_extension,
+        GUID_CONTENT_DESCRIPTION
+        | GUID_EXTENDED_CONTENT_DESCRIPTION
+        | GUID_CONTENT_BRANDING
+        | GUID_SCRIPT_COMMAND
+        | GUID_MARKER => !in_extension,
+        _ => true,
+    }
+}
+
+/// `all_tags_strip` may drop known tag objects from either
+/// child list, so non-canonical placement is fine there.
+/// Every other rewrite edits only the canonical copies, so
+/// a non-canonical tag object would keep a stale value past
+/// a reported edit/strip and refuses by name instead.
+fn validate_rewrite(
+    data: &[u8],
+    parsed: &Parsed,
+    all_tags_strip: bool,
+) -> PropertiesResult<Validated> {
     if parsed.declared_count as usize != parsed.children.len() {
         return Err(invalid(format!(
             "ASF Header Object declares {} child objects but {} parse",
@@ -1142,6 +1213,35 @@ fn validate_rewrite(data: &[u8], parsed: &Parsed) -> PropertiesResult<Validated>
             ));
         }
     }
+    if ext_children
+        .iter()
+        .any(|obj| obj.guid == GUID_HEADER_EXTENSION)
+    {
+        return Err(unsupported(
+            "ASF Header Extension contains a nested Header Extension object; refusing rewrite rather than guess which copy other players read",
+        ));
+    }
+    if !all_tags_strip {
+        for (obj, in_extension) in parsed
+            .children
+            .iter()
+            .map(|obj| (obj, false))
+            .chain(ext_children.iter().map(|obj| (obj, true)))
+        {
+            if let Some(name) = tag_object_name(&obj.guid) {
+                if !tag_object_canonical(&obj.guid, in_extension) {
+                    let place = if in_extension {
+                        "inside the Header Extension"
+                    } else {
+                        "at header top level"
+                    };
+                    return Err(unsupported(format!(
+                        "ASF {name} object sits {place}, outside its canonical location; refusing rewrite rather than leave a stale copy other players may read (all-tags strip removes it)"
+                    )));
+                }
+            }
+        }
+    }
     // File Properties: exactly one, standard size, not
     // broadcast, declared size honest.
     let file_props = parsed
@@ -1167,8 +1267,9 @@ fn validate_rewrite(data: &[u8], parsed: &Parsed) -> PropertiesResult<Validated>
             data.len()
         )));
     }
-    // Data Object must follow the header when anything does.
-    if parsed.header_size < data.len() {
+    // A Data Object must follow the header: a header-only
+    // file has no media to preserve and refuses by name.
+    {
         let rest = &data[parsed.header_size..];
         if rest.len() < 24 || rest[..16] != GUID_DATA {
             return Err(unsupported(
@@ -1188,16 +1289,33 @@ fn validate_rewrite(data: &[u8], parsed: &Parsed) -> PropertiesResult<Validated>
             )));
         }
     }
-    let cd = match parsed.find(&GUID_CONTENT_DESCRIPTION) {
-        Some(obj) => Some(parse_content_description(data, obj, true)?),
-        None => None,
+    // All-tags strip drops whole tag objects by GUID, so it
+    // neither needs nor should be blocked by their record
+    // contents. Other rewrites strict-parse every canonical
+    // tag object so malformed copies cannot hide stale
+    // values.
+    let cd = if all_tags_strip {
+        None
+    } else {
+        match parsed.find(&GUID_CONTENT_DESCRIPTION) {
+            Some(obj) => Some(parse_content_description(data, obj, true)?),
+            None => None,
+        }
     };
-    let ecd_records = match parsed.find(&GUID_EXTENDED_CONTENT_DESCRIPTION) {
-        Some(obj) => parse_ecd_records(data, obj, true)?,
-        None => Vec::new(),
+    let ecd_records = if all_tags_strip {
+        Vec::new()
+    } else {
+        match parsed.find(&GUID_EXTENDED_CONTENT_DESCRIPTION) {
+            Some(obj) => parse_ecd_records(data, obj, true)?,
+            None => Vec::new(),
+        }
     };
     let mut metadata = Vec::new();
+    let mut total_metadata_records = 0usize;
     for (idx, obj) in ext_children.iter().enumerate() {
+        if all_tags_strip {
+            break;
+        }
         if obj.guid == GUID_METADATA || obj.guid == GUID_METADATA_LIBRARY {
             let what = if obj.guid == GUID_METADATA {
                 "Metadata"
@@ -1205,6 +1323,12 @@ fn validate_rewrite(data: &[u8], parsed: &Parsed) -> PropertiesResult<Validated>
                 "Metadata Library"
             };
             let records = parse_metadata_records(data, obj, true, what)?;
+            total_metadata_records = total_metadata_records.saturating_add(records.len());
+            if total_metadata_records > MAX_TOTAL_METADATA_RECORDS {
+                return Err(invalid(format!(
+                    "ASF Metadata objects declare more than {MAX_TOTAL_METADATA_RECORDS} records in total; refusing rewrite"
+                )));
+            }
             metadata.push((idx, *obj, records));
         }
     }
@@ -1392,6 +1516,11 @@ fn assemble(
         if pad >= 24 {
             let at = padding_at.unwrap_or(items.len());
             items.insert(at, zeroed_padding(pad));
+            if let Some(idx) = file_props_item {
+                if idx >= at {
+                    file_props_item = Some(idx + 1);
+                }
+            }
             parsed.header_size
         } else {
             // A padding object needs 24 bytes; a smaller
@@ -1438,7 +1567,7 @@ fn padding_has_nonzero(data: &[u8], parsed: &Parsed, validated: &Validated) -> b
 
 pub(crate) fn edit_asf(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u8>> {
     let parsed = parse_header(data)?;
-    let validated = validate_rewrite(data, &parsed)?;
+    let validated = validate_rewrite(data, &parsed, false)?;
     let mut rewriter = Rewriter::new(data, &parsed, &validated);
 
     let artist_removed = edits
@@ -1506,46 +1635,29 @@ pub(crate) fn strip_asf(
     removed: &mut Vec<String>,
 ) -> PropertiesResult<Vec<u8>> {
     let parsed = parse_header(data)?;
-    let validated = validate_rewrite(data, &parsed)?;
+    let validated = validate_rewrite(data, &parsed, options.all_tags)?;
     let mut rewriter = Rewriter::new(data, &parsed, &validated);
     let had_nonzero_padding = padding_has_nonzero(data, &parsed, &validated);
 
     if options.all_tags {
-        for (guid, name) in [
-            (GUID_CONTENT_DESCRIPTION, "ASF Content Description object"),
-            (
-                GUID_EXTENDED_CONTENT_DESCRIPTION,
-                "ASF Extended Content Description object",
-            ),
-            (GUID_CONTENT_BRANDING, "ASF Content Branding object"),
-            (GUID_SCRIPT_COMMAND, "ASF Script Command object"),
-            (GUID_MARKER, "ASF Marker object"),
-        ] {
-            for (idx, obj) in parsed.children.iter().enumerate() {
-                if obj.guid == guid {
-                    rewriter.plans[idx] = ChildPlan::Drop;
-                    removed.push(name.to_string());
-                }
+        // Every known tag object drops from either child
+        // list: a non-canonical copy is still a tag copy.
+        for (idx, obj) in parsed.children.iter().enumerate() {
+            if let Some(name) = tag_object_name(&obj.guid) {
+                rewriter.plans[idx] = ChildPlan::Drop;
+                removed.push(format!("ASF {name} object"));
             }
         }
         for (idx, obj) in validated.ext_children.iter().enumerate() {
-            let name = if obj.guid == GUID_METADATA {
-                Some("ASF Metadata object")
-            } else if obj.guid == GUID_METADATA_LIBRARY {
-                Some("ASF Metadata Library object")
-            } else {
-                None
-            };
-            if let Some(name) = name {
+            if let Some(name) = tag_object_name(&obj.guid) {
                 rewriter.ext_plans[idx] = ChildPlan::Drop;
-                removed.push(name.to_string());
+                removed.push(format!("ASF {name} object"));
             }
         }
     } else {
         let is_comment =
             |record: &Record| matches!(record.classified(), Some((TagField::Comment, _)));
-        let is_picture =
-            |record: &Record| record.name.as_deref().map(is_picture_name).unwrap_or(false);
+        let is_picture = |record: &Record| record.picture;
         // One pass over each record list, so comments+EXIF
         // strip together cannot resurrect each other's drops.
         let drop_record = |record: &Record| {
@@ -1985,6 +2097,210 @@ mod tests {
     }
 
     #[test]
+    fn padding_before_stream_and_file_properties_stays_honest() {
+        // Padding first, then Stream Properties, then File
+        // Properties: the padding-absorbed rewrite re-inserts
+        // Padding ahead of both, so the File Properties size
+        // patch must follow the shifted index instead of
+        // landing in the stream object.
+        let stream = audio_stream();
+        let data = assemble_fixture(&[
+            padding(&[0xAB; 512]),
+            stream.clone(),
+            file_properties(),
+            content_description("Old Title", "", "", "", ""),
+        ]);
+        let out = edit_asf(&data, &[TagEdit::set(TagField::Title, "New")]).unwrap();
+        assert_eq!(u64le(&out, 16), u64le(&data, 16));
+        assert_eq!(tail(&out), tail(&data));
+        assert_eq!(
+            read_asf_tags(&out).unwrap().get(TagField::Title),
+            Some("New")
+        );
+        assert!(padding_payloads_zeroed(&out));
+        let parsed = parse_header(&out).unwrap();
+        let stream_obj = parsed.find(&GUID_STREAM_PROPERTIES).unwrap();
+        assert_eq!(&out[stream_obj.start..stream_obj.end()], stream.as_slice());
+        let fp = parsed.find(&GUID_FILE_PROPERTIES).unwrap();
+        assert_eq!(u64le(fp.body(&out), 16), Some(out.len() as u64));
+
+        // Padding directly before File Properties: the size
+        // patch must not land in the zeroed padding payload.
+        let data = assemble_fixture(&[
+            padding(&[0xCD; 512]),
+            file_properties(),
+            content_description("Old Title", "", "", "", ""),
+        ]);
+        let out = edit_asf(&data, &[TagEdit::set(TagField::Title, "New")]).unwrap();
+        assert!(padding_payloads_zeroed(&out));
+        let parsed = parse_header(&out).unwrap();
+        let fp = parsed.find(&GUID_FILE_PROPERTIES).unwrap();
+        assert_eq!(u64le(fp.body(&out), 16), Some(out.len() as u64));
+    }
+
+    #[test]
+    fn wm_artist_description_and_obscured_names_classify() {
+        let data = assemble_fixture(&[
+            file_properties(),
+            extended_content_description(&[
+                ecd_text("WM/Artist", "Alias Artist"),
+                ecd_text("WM/Description", "Alias note"),
+                ecd_record("WM/Picture\0junk", 1, b"jpegbytes"),
+                ecd_text("\u{feff}WM/Genre", "Jazz"),
+            ]),
+        ]);
+        let tags = read_asf_tags(&data).unwrap();
+        assert_eq!(tags.get(TagField::Artist), Some("Alias Artist"));
+        assert_eq!(tags.get(TagField::Comment), Some("Alias note"));
+        assert_eq!(tags.get(TagField::Genre), Some("Jazz"));
+
+        // Editing Artist/Comment drops the WM/ aliases, and
+        // EXIF strip drops the interior-NUL picture record a
+        // C-string reader would surface as WM/Picture.
+        let out = edit_asf(
+            &data,
+            &[
+                TagEdit::remove(TagField::Artist),
+                TagEdit::remove(TagField::Comment),
+            ],
+        )
+        .unwrap();
+        let tags = read_asf_tags(&out).unwrap();
+        assert_eq!(tags.get(TagField::Artist), None);
+        assert_eq!(tags.get(TagField::Comment), None);
+        let mut removed = Vec::new();
+        let out = strip_asf(
+            &data,
+            StripOptions {
+                exif: true,
+                comments: false,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(!out.windows(9).any(|w| w == b"jpegbytes"));
+        assert!(removed.iter().any(|r| r.contains("WM/Picture")));
+    }
+
+    #[test]
+    fn noncanonical_tag_objects_refuse_edit_and_drop_on_all_tags() {
+        // Metadata at header top level and Content
+        // Description inside the Header Extension: neither
+        // is where readers canonically look, so an edit or
+        // partial strip refuses by name rather than leave a
+        // stale copy, while all-tags strip drops both.
+        let data = assemble_fixture(&[
+            file_properties(),
+            metadata_object(
+                GUID_METADATA,
+                &[metadata_record(0, "WM/AlbumTitle", "Top Album")],
+            ),
+            header_extension(&[content_description("Hidden", "", "", "", "")]),
+            content_description("Visible", "", "", "", ""),
+        ]);
+        let err = edit_asf(&data, &[TagEdit::set(TagField::Title, "X")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Metadata object sits at header top level"),
+            "{err}"
+        );
+        let mut removed = Vec::new();
+        let err = strip_asf(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: true,
+                all_tags: false,
+            },
+            &mut removed,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("outside its canonical location"), "{err}");
+
+        let mut removed = Vec::new();
+        let out = strip_asf(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(read_asf_tags(&out).unwrap().fields.is_empty());
+        let text = String::from_utf16_lossy(
+            &out.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        );
+        assert!(!text.contains("Top Album"));
+        assert!(!text.contains("Hidden"));
+        assert!(removed.iter().any(|r| r.contains("Metadata object")));
+        assert!(removed
+            .iter()
+            .any(|r| r.contains("Content Description object")));
+        assert_eq!(tail(&out), tail(&data));
+
+        // A nested Header Extension refuses every rewrite.
+        let nested = assemble_fixture(&[
+            file_properties(),
+            header_extension(&[header_extension(&[])]),
+        ]);
+        let err = edit_asf(&nested, &[TagEdit::set(TagField::Title, "X")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nested Header Extension"), "{err}");
+        let mut removed = Vec::new();
+        assert!(strip_asf(
+            &nested,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn aggregate_metadata_record_cap_refuses_rewrite() {
+        // Each object is under the per-object cap; together
+        // they pass the aggregate cap.
+        let records = vec![metadata_record(0, "X", ""); 40_000];
+        let data = assemble_fixture(&[
+            file_properties(),
+            header_extension(&[
+                metadata_object(GUID_METADATA, &records),
+                metadata_object(GUID_METADATA_LIBRARY, &records),
+            ]),
+        ]);
+        let err = edit_asf(&data, &[TagEdit::set(TagField::Title, "X")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("records in total"), "{err}");
+        // All-tags strip drops the objects whole without
+        // parsing their records, so the cap does not block it.
+        let mut removed = Vec::new();
+        let out = strip_asf(
+            &data,
+            StripOptions {
+                exif: false,
+                comments: false,
+                all_tags: true,
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert!(removed.iter().any(|r| r.contains("Metadata object")));
+        assert_eq!(tail(&out), tail(&data));
+    }
+
+    #[test]
     fn strip_all_comments_and_exif() {
         let data = full_fixture();
         let mut removed = Vec::new();
@@ -2200,6 +2516,18 @@ mod tests {
         // No Data Object after the header.
         let mut data = full_fixture();
         data[header_size] ^= 0xFF;
+        let err = edit_asf(&data, &edit).unwrap_err().to_string();
+        assert!(err.contains("Data Object"), "{err}");
+        // Header-only file: nothing follows the header, so
+        // there is no Data Object at all. Patch the declared
+        // file size to the truncated length so the Data
+        // Object check is the one that fires; reads still work.
+        let mut data = full_fixture();
+        data.truncate(header_size);
+        let parsed = parse_header(&data).unwrap();
+        let fp_at = parsed.find(&GUID_FILE_PROPERTIES).unwrap().start;
+        data[fp_at + 40..fp_at + 48].copy_from_slice(&(header_size as u64).to_le_bytes());
+        assert!(read_asf_tags(&data).is_ok());
         let err = edit_asf(&data, &edit).unwrap_err().to_string();
         assert!(err.contains("Data Object"), "{err}");
         // Header Extension reserved GUID wrong.

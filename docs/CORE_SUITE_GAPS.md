@@ -36,7 +36,8 @@ nothing here claims real-Windows/Mac proof.
   byte-exact. Strip: all-tags removes Content
   Description, Extended Content Description, Metadata,
   Metadata Library, Content Branding, Script Command and
-  Marker objects and zeroes padding; comments clears the
+  Marker objects from either child list and zeroes
+  padding; comments clears the
   description plus comment-named records; EXIF drops
   `WM/Picture`. Preview `asf_metadata` surfaces stream
   kind, duration, channels/sample rate or dimensions,
@@ -49,8 +50,10 @@ nothing here claims real-Windows/Mac proof.
   Content Description / File Properties / Header
   Extension, declared-size-mismatch, missing/truncated
   Data Object, malformed tag-object (counts/lengths/
-  trailing bytes) and Marker-plus-header-resize files
-  refuse rewrites by name (reads still work, first
+  trailing bytes), nested Header Extension,
+  non-canonical tag-object placement (all-tags strip drops
+  those copies instead) and Marker-plus-header-resize
+  files refuse rewrites by name (reads still work, first
   duplicate wins); a header shrink remainder under 24
   bytes cannot be re-padded, so the header shrinks by
   that remainder; Extended Stream Properties stream names
