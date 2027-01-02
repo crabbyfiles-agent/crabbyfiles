@@ -14,11 +14,14 @@ before Chief publishes:
        per zip asset promised in the draft notes (the steps are
        derived from that asset list, so promising another arch
        of a known platform -- e.g. macOS x86_64 beside arm64 --
-       packages it without editing this harness; a promised zip
-       with no known packager, a near-zip row that is not an
-       exact zip name, or a known platform with no promised zip
-       at all refuses by name, so a dropped or mistyped table
-       row cannot pass green)
+       packages it without editing this harness; every captured
+       asset-table row must match a known asset shape (canonical
+       platform zip, the versioned setup.exe, SHA256SUMS.txt)
+       or it refuses by name, a table-shaped row naming an
+       asset but failing capture refuses instead of staying
+       invisible, and a known platform with no promised zip at
+       all refuses by name, so a dropped or mistyped table row
+       cannot pass green)
     -> dist/ contains exactly the zip asset names promised in
        docs/releases/v0.2.0-draft-notes.md (setup.exe is
        conditional there; --with-setup adds a stub installer)
@@ -46,6 +49,7 @@ import sys
 import tempfile
 import threading
 import types
+import unicodedata
 import zipfile
 from pathlib import Path
 
@@ -157,16 +161,118 @@ def _completeness_error(names, version):
             "dropped table row cannot shrink the release")
 
 
-def _malformed_zip_error(name):
-    """Refusal for a row that purports to name a zip asset but
-    is not an exact zip name (trailing space, .ZIP, .zip.bak):
-    silently dropping it would let the notes appear to promise
-    an asset nothing packages or compares."""
-    if ".zip" in name.casefold() and not name.endswith(".zip"):
-        return (f"draft notes asset table row {name!r} looks "
-                "like a zip asset but is not an exact zip name; "
-                "fix the row instead of silently dropping the "
-                "asset it appears to promise")
+def _known_asset(name, version):
+    """True for exactly the asset shapes a release may promise:
+    a canonical platform zip, the versioned setup.exe, or
+    SHA256SUMS.txt. Validation is by this allowlist, not by
+    spelling checks on one suffix: a row naming anything else
+    (.zi, .tar.gz, .dmg, setup.EXE, a trailing space, a
+    fullwidth dot) is a mistyped promise, and silently
+    dropping it would let the notes appear to promise an
+    asset nothing packages or compares."""
+    return (_zip_platform(name, version) is not None
+            or name == f"crabbyfiles-{version}-setup.exe"
+            or name == "SHA256SUMS.txt")
+
+
+def _unknown_asset_error(name, version):
+    return (f"draft notes asset table row {name!r} is not a "
+            "known asset shape (canonical linux/macos/windows "
+            f"zip, crabbyfiles-{version}-setup.exe, or "
+            "SHA256SUMS.txt); fix the row, or teach "
+            "release-dry-run.py the new asset's packager first, "
+            "instead of silently dropping the asset it appears "
+            "to promise")
+
+
+def _asset_like(text, strong=False):
+    """True when a table cell purports to name a release asset.
+
+    Detection only, for rows that fail capture: normalising
+    (NFKC, format characters stripped, case folded) means a
+    fullwidth dot or a zero-width split cannot hide the stem.
+    Whether a captured name is actually valid is judged by
+    _known_asset, never by this heuristic. The strong form
+    (later cells, where a contents cell may legitimately be
+    just `crabbyfiles.exe` or `INSTALL-MACOS.md`) requires a
+    platform/arch/setup stem beside the name stem."""
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFKC", text)
+        if unicodedata.category(ch) != "Cf").casefold()
+    platform = any(p in folded for p in KNOWN_PLATFORMS)
+    arch = any(a in folded for a in
+               ("x86_64", "aarch64", "arm64", "x64"))
+    if "sha256" in folded or "setup.exe" in folded:
+        return True
+    if strong:
+        return (("crabby" in folded and (platform or arch))
+                or (platform and arch and "." in folded))
+    if "crabby" in folded:
+        return True
+    return platform and "." in folded and any(
+        ext in folded for ext in ("zip", "tar", "dmg", "exe",
+                                  "gz", "xz"))
+
+
+def _clean_cell(cell):
+    """A table cell with Markdown decoration stripped: outer
+    whitespace, code-span backticks, bold/italic markers, and
+    a [text](url) link reduced to its text."""
+    cleaned = cell.strip().strip("`").strip()
+    cleaned = cleaned.strip("*_~").strip().strip("`").strip()
+    link = re.fullmatch(r"\[([^\]]+)\]\([^)]*\)", cleaned)
+    if link:
+        cleaned = link.group(1).strip().strip("`").strip()
+    return cleaned
+
+
+def _uncaptured_asset_error(line, captured=False):
+    """Refusal for a table-shaped line naming an asset in a
+    shape the row capture does not accept (no backticks, no
+    pipe after the closing backtick, bold/link instead of a
+    code span, asset in a later cell): such a row renders as
+    promising the asset while staying invisible to the
+    harness, which is exactly how an extra-arch row would
+    pass green unpromised. Prose mentions inside a contents
+    cell are not promises and stand. With captured=True the
+    first cell already yielded its row, so only later cells
+    are judged. A line not starting with a pipe is only a
+    row when its first cell alone names an asset (missing
+    leading pipe); a shell pipeline in a code fence is not."""
+    pipe_led = line.lstrip().startswith("|")
+    # Split into cells on unescaped pipes; the empty fragments
+    # outside the outer pipes are not cells.
+    cells = re.split(r"(?<!\\)\|", line)
+    if cells and not cells[0].strip():
+        cells = cells[1:]
+    if cells and not cells[-1].strip():
+        cells = cells[:-1]
+    for index, cell in enumerate(cells):
+        if captured and index == 0:
+            continue
+        if not pipe_led and index > 0:
+            break
+        cleaned = _clean_cell(cell)
+        if not cleaned:
+            continue
+        candidates = [cleaned] if len(cleaned.split()) == 1 \
+            else []
+        if index == 0:
+            # The asset cell: a code span anywhere in it naming
+            # an asset is a promise even with junk after it
+            # (missing pipe shape), and in a pipe-led row its
+            # first token is too.
+            candidates += re.findall(r"`([^`]+)`", cell)
+            if pipe_led:
+                candidates.append(_clean_cell(cell.split()[0]))
+        for candidate in candidates:
+            if _asset_like(candidate, strong=index > 0):
+                return (f"draft notes table line {line.strip()!r} "
+                        f"names asset {candidate!r} in a shape "
+                        "the asset table capture does not accept "
+                        "(rows look like: | `asset-name` | ... |); "
+                        "fix the row instead of leaving the asset "
+                        "it appears to promise invisible")
     return None
 
 
@@ -174,21 +280,38 @@ def expected_assets(notes_text, version, with_setup):
     """Zip asset names promised in the draft-notes asset table.
 
     Table rows look like: | `crabbyfiles-linux-x86_64.zip` | ... |
+    (optional leading whitespace and blockquote markers are
+    tolerated, as Markdown renders those as table rows too).
     The setup.exe row is conditional in the notes, so it is only
     expected with --with-setup. SHA256SUMS.txt must be promised,
     every known platform must promise at least one canonical
-    zip, and a near-zip row refuses by name instead of being
+    zip, every captured row must match a known asset shape,
+    no row may repeat, and a table-shaped line naming an asset
+    in an uncaptured shape refuses by name instead of being
     silently dropped.
     """
     names = []
-    for line in notes_text.splitlines():
-        match = re.match(r"\|\s*`([^`]+)`\s*\|", line)
+    for raw_line in notes_text.splitlines():
+        # A BOM or blockquote markers before the row do not
+        # stop Markdown rendering it as a table row.
+        line = re.sub(r"^[\s\u200b-\u200d\u2060\ufeff]*"
+                      r"(?:>[ \t]*)*", "", raw_line)
+        match = re.match(r"[ \t]*\|\s*`([^`]+)`\s*\|", line)
         if match:
             names.append(match.group(1))
+        if "|" in line:
+            error = _uncaptured_asset_error(
+                line, captured=bool(match))
+            if error:
+                return None, error
+    seen = set()
     for name in names:
-        error = _malformed_zip_error(name)
-        if error:
-            return None, error
+        if not _known_asset(name, version):
+            return None, _unknown_asset_error(name, version)
+        if name in seen:
+            return None, (f"draft notes asset table promises "
+                          f"{name} more than once")
+        seen.add(name)
     zips = sorted(n for n in names if n.endswith(".zip"))
     if "SHA256SUMS.txt" not in names:
         return None, "draft notes asset table does not promise SHA256SUMS.txt"
@@ -219,26 +342,23 @@ def packaging_steps(fix, stub, want, version, stub_env):
     seen = set()
     setup = f"crabbyfiles-{version}-setup.exe"
     for name in want:
-        error = _malformed_zip_error(name)
-        if error:
-            return None, error
-        if not name.endswith(".zip"):
-            # setup.exe is the one promised non-zip asset, and
-            # the caller stubs it; anything else in the promised
-            # set has no packager and must not pass silently.
-            if name == setup:
-                continue
+        # Category rule, same as expected_assets: only known
+        # asset shapes may reach a packaging step, so a
+        # mistyped name (.zi, .tar.gz, setup.EXE) refuses by
+        # name here too instead of depending on the caller
+        # having filtered it out first.
+        if not _known_asset(name, version) \
+                or name == "SHA256SUMS.txt":
             return None, (f"draft notes promise asset {name} "
                           "with no known packaging step; teach "
                           "release-dry-run.py its packager first")
         if name in seen:
             return None, f"draft notes promise {name} more than once"
         seen.add(name)
+        if name == setup:
+            # The one promised non-zip asset; caller stubs it.
+            continue
         platform = _zip_platform(name, version)
-        if platform is None:
-            return None, (f"draft notes promise zip asset {name} "
-                          "with no known packaging step; teach "
-                          "release-dry-run.py its packager first")
         if platform == "windows":
             steps.append(
                 (["bash", str(fix / "packaging/windows/package-zip.sh")],
