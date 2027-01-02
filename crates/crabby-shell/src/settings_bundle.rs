@@ -114,6 +114,20 @@ pub fn is_invisible_char(c: char) -> bool {
         )
 }
 
+/// Judgement sentinel for the joiner class: invisible/format
+/// characters, controls, and the tab/LF/CR class URL parsers
+/// strip. Inside an authority a joiner is data, never a
+/// terminator (`https://user:hunter<ZWSP>2zz@host` is one
+/// userinfo); between a credential key and its value it is a
+/// separator, exactly like the space it replaces. The
+/// sentinel is a judgement device only: display output maps
+/// it back to a plain space, so it is never emitted.
+const JOINER_SENTINEL: char = '\u{f0009}';
+
+fn is_joiner_sentinel(c: char) -> bool {
+    c == JOINER_SENTINEL
+}
+
 fn has_forbidden_text_char(text: &str) -> bool {
     text.chars().any(|c| c.is_control() || is_invisible_char(c))
 }
@@ -815,7 +829,7 @@ fn is_combining_mark(c: char) -> bool {
 /// identity only; it never grants (callers require the exact
 /// spelling for a grant).
 fn fold_key_char(c: char) -> Option<char> {
-    if c.is_control() || is_invisible_char(c) || is_combining_mark(c) {
+    if c.is_control() || is_invisible_char(c) || is_combining_mark(c) || is_joiner_sentinel(c) {
         return None;
     }
     let n = c as u32;
@@ -1269,7 +1283,20 @@ const BENIGN_KEY_MODIFIERS: &[&str] = &[
 /// credential-position handling (detail judgement).
 fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
     fn printable(code: u32) -> Option<char> {
-        char::from_u32(code).filter(|c| matches!(c, ' '..='~' | '\t'))
+        // Encoded joiners (tab/LF/CR, other controls,
+        // invisible/format spellings) decode to the joiner
+        // sentinel, not a literal terminator: inside an
+        // authority they are data, between key and value a
+        // separator.
+        char::from_u32(code).and_then(|c| {
+            if matches!(c, ' '..='~') {
+                Some(c)
+            } else if c.is_control() || is_invisible_char(c) {
+                Some(JOINER_SENTINEL)
+            } else {
+                None
+            }
+        })
     }
     fn hex_val(bytes: &[u8]) -> Option<u32> {
         let mut value: u32 = 0;
@@ -1282,7 +1309,8 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
         match name.to_ascii_lowercase().as_str() {
             "equals" => Some('='),
             "colon" => Some(':'),
-            "tab" | "nbsp" | "newline" => Some(' '),
+            "tab" | "newline" => Some(JOINER_SENTINEL),
+            "nbsp" => Some(' '),
             "sol" => Some('/'),
             "commat" => Some('@'),
             "semi" => Some(';'),
@@ -1476,7 +1504,7 @@ fn key_segments(key: &str) -> Vec<String> {
     let mut prev_upper = false;
     for (idx, c) in chars.iter().enumerate() {
         let c = *c;
-        if c.is_control() || is_invisible_char(c) || is_combining_mark(c) {
+        if c.is_control() || is_invisible_char(c) || is_combining_mark(c) || is_joiner_sentinel(c) {
             continue;
         }
         let mapped = match c {
@@ -1949,7 +1977,12 @@ pub fn value_has_url_credentials(value: &str) -> bool {
     let decoded = decode_encoded_joiners(value, false);
     let normalized: String = decoded
         .chars()
-        .filter(|c| !c.is_control() && !is_invisible_char(*c) && !is_combining_mark(*c))
+        .filter(|c| {
+            !c.is_control()
+                && !is_invisible_char(*c)
+                && !is_combining_mark(*c)
+                && !is_joiner_sentinel(*c)
+        })
         .map(|c| {
             if c == '\\' {
                 '/'
@@ -2016,7 +2049,9 @@ fn redact_detail(text: &str) -> String {
     }
     fn word_end(text: &str) -> usize {
         text.find(|c: char| {
-            c.is_whitespace() || matches!(c, '=' | ':' | ',' | ';' | ')' | ']' | '}' | '+')
+            c.is_whitespace()
+                || is_joiner_sentinel(c)
+                || matches!(c, '=' | ':' | ',' | ';' | ')' | ']' | '}' | '+')
         })
         .unwrap_or(text.len())
     }
@@ -2040,7 +2075,11 @@ fn redact_detail(text: &str) -> String {
     fn value_end(value: &str) -> usize {
         quoted_end(value).unwrap_or_else(|| {
             value
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || is_joiner_sentinel(c)
+                        || matches!(c, ',' | ';' | ')' | ']' | '}')
+                })
                 .unwrap_or(value.len())
         })
     }
@@ -2048,7 +2087,7 @@ fn redact_detail(text: &str) -> String {
         let mut end = first_end;
         loop {
             let tail = &value[end..];
-            let gap_len = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+            let gap_len = tail.len() - tail.trim_start_matches([' ', '\t', JOINER_SENTINEL]).len();
             if gap_len == 0 || end + gap_len >= value.len() {
                 return end;
             }
@@ -2068,30 +2107,61 @@ fn redact_detail(text: &str) -> String {
     fn userinfo_range(rest: &str) -> Option<(usize, usize)> {
         // Authority introducers by category, matching
         // `value_has_url_credentials`: a scheme colon with
-        // any slash/backslash run (`https://`, `https:\\`,
-        // `https:\`, `https:/\`), or a leading slash/
-        // backslash run (`//`, `\\`, `\/`). A bare host
-        // authority with no `@` is exact.
-        let slash_run = |s: &str| {
+        // any slash/backslash run, or a leading slash/
+        // backslash run. Joiner sentinels inside the scheme
+        // or between separators drop for judgement, as URL
+        // parsers strip the tab/LF/CR class anywhere. A bare
+        // host authority with no `@` is exact.
+        let skip_sentinels = |s: &str| {
             s.chars()
-                .take_while(|c| matches!(c, '/' | '\\'))
+                .take_while(|c| is_joiner_sentinel(*c))
                 .map(char::len_utf8)
                 .sum::<usize>()
         };
-        let lead_run = slash_run(rest);
-        let authority_start = if lead_run > 0 {
-            lead_run
+        // (byte length, separator count) of a slash/backslash
+        // run with joiner sentinels interspersed.
+        let slash_run = |s: &str| {
+            let mut bytes = 0usize;
+            let mut count = 0usize;
+            for c in s.chars() {
+                if matches!(c, '/' | '\\') {
+                    count += 1;
+                } else if !is_joiner_sentinel(c) {
+                    break;
+                }
+                bytes += c.len_utf8();
+            }
+            (bytes, count)
+        };
+        let lead = skip_sentinels(rest);
+        let body = &rest[lead..];
+        let (lead_bytes, lead_count) = slash_run(body);
+        let authority_start = if lead_count > 0 {
+            lead + lead_bytes
         } else {
-            let colon = word_end(rest);
-            if !rest[colon..].starts_with(':') || !rest[..colon].chars().any(|c| c.is_alphabetic())
-            {
+            // Scheme: letters/digits/+/-/. with sentinels
+            // interspersed, at least one letter, then ':'
+            // and a separator run.
+            let mut bytes = 0usize;
+            let mut has_letter = false;
+            for c in body.chars() {
+                if is_joiner_sentinel(c) {
+                    bytes += c.len_utf8();
+                } else if c.is_alphanumeric() || matches!(c, '+' | '-' | '.') {
+                    has_letter |= c.is_alphabetic();
+                    bytes += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if !has_letter || !body[bytes..].starts_with(':') {
                 return None;
             }
-            let run = slash_run(&rest[colon + 1..]);
-            if run == 0 {
+            let (run_bytes, run_count) = slash_run(&body[bytes + 1..]);
+            if run_count == 0 {
                 return None;
             }
-            colon + 1 + run
+            lead + bytes + 1 + run_bytes
         };
         let after = &rest[authority_start..];
         // Authority ends only at whitespace, slash or
@@ -2100,7 +2170,8 @@ fn redact_detail(text: &str) -> String {
         // paren/bracket/brace, and apostrophe are valid
         // inside userinfo and never terminate it, so a
         // literal marker's closing bracket cannot shield
-        // the fragment after it.
+        // the fragment after it. A joiner sentinel is data
+        // inside the authority, never a terminator.
         let authority_end = after
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '<' | '>')
@@ -2125,7 +2196,9 @@ fn redact_detail(text: &str) -> String {
     /// stay exact. Returns (value start, value end).
     fn glued_range(rest: &str) -> Option<(usize, usize)> {
         fn left_judges(left: &str) -> bool {
-            if credential_name(left) {
+            if credential_name(left)
+                || matches!(key_segments(left).concat().as_str(), "bearer" | "basic")
+            {
                 return true;
             }
             if !is_sensitive_key(left) {
@@ -2153,13 +2226,20 @@ fn redact_detail(text: &str) -> String {
             true
         }
         let token_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}'))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || is_joiner_sentinel(c)
+                    || matches!(c, ',' | ';' | ')' | ']' | '}')
+            })
             .unwrap_or(rest.len());
         let mut sep_count = 0usize;
         let mut prev_sep_end = 0usize;
         let mut prev_component = "";
         for (i, c) in rest[..token_end].char_indices() {
-            if !matches!(c, '@' | '#' | '|' | '~' | '\\') {
+            if !matches!(
+                c,
+                '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+'
+            ) {
                 continue;
             }
             sep_count += 1;
@@ -2182,7 +2262,10 @@ fn redact_detail(text: &str) -> String {
                 continue;
             }
             let after_sep = &rest[i + c.len_utf8()..];
-            let gap = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+            let gap = after_sep.len()
+                - after_sep
+                    .trim_start_matches([' ', '\t', JOINER_SENTINEL])
+                    .len();
             let value = &after_sep[gap..];
             if value.is_empty() {
                 continue;
@@ -2234,7 +2317,10 @@ fn redact_detail(text: &str) -> String {
             let mut cursor = first_end;
             for _ in 0..2 {
                 let gap = &rest[cursor..];
-                let gap_len = gap.len() - gap.trim_start().len();
+                let gap_len = gap.len()
+                    - gap
+                        .trim_start_matches(|c: char| c.is_whitespace() || is_joiner_sentinel(c))
+                        .len();
                 if gap_len == 0 || cursor + gap_len >= rest.len() {
                     break;
                 }
@@ -2277,11 +2363,12 @@ fn redact_detail(text: &str) -> String {
                             | "product"
                             | "activation"
                     );
-                if credential_segment_core(&joined)
-                    && (!is_key || CREDENTIAL_NEEDLES.contains(&joined.as_str()))
-                    && (CREDENTIAL_NEEDLES.contains(&joined.as_str())
-                        || credential_name(first)
-                        || stem_join)
+                if matches!(joined.as_str(), "bearer" | "basic")
+                    || (credential_segment_core(&joined)
+                        && (!is_key || CREDENTIAL_NEEDLES.contains(&joined.as_str()))
+                        && (CREDENTIAL_NEEDLES.contains(&joined.as_str())
+                            || credential_name(first)
+                            || stem_join))
                 {
                     key_end = cursor;
                     is_key = true;
@@ -2296,14 +2383,17 @@ fn redact_detail(text: &str) -> String {
             let after_key = &rest[key_end..];
             let sep_len = after_key.len()
                 - after_key
-                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '+'))
+                    .trim_start_matches(|c: char| {
+                        c.is_whitespace() || is_joiner_sentinel(c) || matches!(c, '=' | ':' | '+')
+                    })
                     .len();
             let has_assignment_sep = after_key[..sep_len].chars().any(|c| matches!(c, '=' | ':'));
             let value = &after_key[sep_len..];
             if sep_len > 0 && !value.is_empty() {
                 let v_end = value_end(value);
                 let v_word = &value[..v_end];
-                let after_value = value[v_end..].trim_start();
+                let after_value = value[v_end..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || is_joiner_sentinel(c));
                 let scheme_marker = is_key
                     && matches!(folded(v_word).as_str(), "bearer" | "basic")
                     && quoted_end(value).is_none();
@@ -2393,9 +2483,12 @@ fn redact_detail(text: &str) -> String {
 }
 
 /// Redact one bounded window of detail: control/invisible
-/// material becomes a separator before judgement (so
-/// filler-joined credential shapes judge like their spaced
-/// twins), encoded joiners decode, credential material
+/// material and the tab/LF/CR class become the joiner
+/// sentinel before judgement (a separator between key and
+/// value, data inside an authority, so filler-joined
+/// credential shapes judge like their spaced twins and
+/// joiner-split userinfo never terminates early), encoded
+/// joiners decode to the same sentinel, credential material
 /// redacts, and only a bounded window is ever read or
 /// copied. Returns the redacted window and whether more
 /// input exists past it. An authority still unterminated at
@@ -2410,8 +2503,8 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
         .chars()
         .take(max_chars.saturating_mul(4).saturating_add(64))
         .map(|c| {
-            if (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || is_invisible_char(c) {
-                ' '
+            if c.is_control() || is_invisible_char(c) {
+                JOINER_SENTINEL
             } else {
                 c
             }
@@ -2481,20 +2574,25 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
         // marker's closing bracket from posing as the
         // authority terminator.
         let bytes = judged.as_bytes();
+        // Joiner sentinel UTF-8, skipped inside separator
+        // runs and counted as a boundary before one, like
+        // the whitespace it replaces.
+        let sentinel_at = |pos: usize| bytes[pos..].starts_with(&[0xf0, 0x80, 0x80, 0x89]);
         let mut i = 0;
         while i < bytes.len() {
             let authority_start = if bytes[i] == b':'
                 && i > 0
                 && (bytes[i - 1].is_ascii_alphabetic() || bytes[i - 1] >= 0x80)
-                && matches!(bytes.get(i + 1), Some(b'/' | b'\\'))
+                && (matches!(bytes.get(i + 1), Some(b'/' | b'\\')) || sentinel_at(i + 1))
             {
                 let mut j = i + 1;
-                while matches!(bytes.get(j), Some(b'/' | b'\\')) {
-                    j += 1;
+                while matches!(bytes.get(j), Some(b'/' | b'\\')) || sentinel_at(j) {
+                    j += if sentinel_at(j) { 4 } else { 1 };
                 }
                 Some(j)
             } else if matches!(bytes[i], b'/' | b'\\')
                 && (i == 0
+                    || (i >= 4 && sentinel_at(i - 4))
                     || matches!(
                         bytes[i - 1],
                         b' ' | b'\t'
@@ -2510,8 +2608,8 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
                     ))
             {
                 let mut j = i;
-                while matches!(bytes.get(j), Some(b'/' | b'\\')) {
-                    j += 1;
+                while matches!(bytes.get(j), Some(b'/' | b'\\')) || sentinel_at(j) {
+                    j += if sentinel_at(j) { 4 } else { 1 };
                 }
                 Some(j)
             } else {
@@ -2545,7 +2643,13 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
             }
         }
     }
-    (redact_detail(&judged), truncated)
+    // The sentinel is judgement-only: display maps it back
+    // to a plain space.
+    let redacted: String = redact_detail(&judged)
+        .chars()
+        .map(|c| if is_joiner_sentinel(c) { ' ' } else { c })
+        .collect();
+    (redacted, truncated)
 }
 
 /// Overflow hash over redacted material only, never the raw
@@ -2591,7 +2695,15 @@ fn bounded_detail(text: &str, max_chars: usize) -> String {
 fn bounded_detail_marked(text: &str, max_chars: usize) -> (String, bool) {
     let (redacted, truncated) = redact_window(text, max_chars);
     let marked = redacted.contains("[redacted]");
-    let mut out: String = redacted.chars().take(max_chars).collect();
+    // Joiner padding renders as spaces; when a marker is
+    // present it must not be pushed out of the head by
+    // that padding.
+    let head_source = if marked {
+        redacted.trim_start_matches(' ')
+    } else {
+        &redacted
+    };
+    let mut out: String = head_source.chars().take(max_chars).collect();
     if truncated || redacted.chars().count() > max_chars {
         out.push_str(&format!(
             "...({} bytes, {:016x})",
@@ -3175,7 +3287,10 @@ fn validate_import(text: &str) -> Result<Config, String> {
     ) -> Result<(), String> {
         *budget = budget.saturating_sub(1);
         if *budget == 0 {
-            return Err(format!("value for {key:?} exceeds the import node budget", key = bounded_render(key, 128)));
+            return Err(format!(
+                "value for {key:?} exceeds the import node budget",
+                key = bounded_render(key, 128)
+            ));
         }
         match value {
             ConfigValue::String(s) => {
@@ -3242,7 +3357,10 @@ fn validate_import(text: &str) -> Result<Config, String> {
                         || !has_visible_alphanumeric(inner_key)
                         || has_forbidden_text_char(inner_key)
                     {
-                        return Err(format!("value for {key:?} contains an invalid table key", key = bounded_render(key, 128)));
+                        return Err(format!(
+                            "value for {key:?} contains an invalid table key",
+                            key = bounded_render(key, 128)
+                        ));
                     }
                     validate_value(key, inner, depth + 1, budget)?;
                 }
@@ -6430,5 +6548,97 @@ mod bundle_residual_tests {
         assert!(text.contains("omitted"), "{text}");
         assert!(import_preview(&Config::new(), &text).is_ok(), "{text}");
         assert!(import_preview(&Config::new(), quoted).is_err());
+    }
+
+    #[test]
+    fn joiner_and_glued_separator_categories_agree() {
+        // Joiner class inside userinfo: invisible/format,
+        // control, and the tab/LF/CR class URL parsers strip
+        // are data inside an authority, never terminators,
+        // short and cap-straddling, display and contains
+        // agreeing. Encoded spellings judge the same.
+        let mut shapes: Vec<String> = Vec::new();
+        for joiner in [
+            '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{00ad}', '\u{202e}',
+            '\u{0001}', '\u{007f}', '\u{034f}', '\u{fe0f}', '\t', '\n', '\r', '\u{000b}',
+            '\u{000c}', '\u{0085}', '\u{2028}',
+        ] {
+            shapes.push(format!("https://user:hunter{joiner}2zz@host.example/"));
+            shapes.push(format!(
+                "https://u@hunter{joiner}2zz{}@host.example/",
+                "x".repeat(2000)
+            ));
+            shapes.push(format!("password{joiner}hunter2zz"));
+        }
+        for encoded in [
+            "%09", "%0a", "%0d", "%00", "%1f", "&#9;", "&#10;", "&#x9;", "&Tab;", "\\u0009",
+            "\\x09",
+        ] {
+            shapes.push(format!("https://user:hunter{encoded}2zz@host.example/"));
+            shapes.push(format!(
+                "https://u@hunter{encoded}2zz{}@host.example/",
+                "x".repeat(2000)
+            ));
+        }
+        for shape in &shapes {
+            assert!(value_has_credential_shape(shape), "{shape:.60}");
+            for shown in [
+                bounded_echo(shape),
+                bounded_detail(shape, 256),
+                bounded_render(shape, 64),
+                history_line(1, "note.text", shape),
+                history_line(1, shape, "west"),
+                export_with(shape),
+            ] {
+                assert!(!shown.contains("hunter"), "{shape:.60} -> {shown}");
+                assert!(!shown.contains("xxxxxxxx"), "{shape:.60} -> {shown}");
+            }
+        }
+        for shape in shapes.iter().filter(|s| s.starts_with("https://user:")) {
+            assert!(value_has_url_credentials(shape), "{shape:.60}");
+        }
+        // One shared glued-separator judgement: every
+        // separator any sink claims redacts after a
+        // credential key or marker, and benign prefixes
+        // stay exact.
+        for sep in ['@', '#', '|', '~', '\\', '$', '!', '&', '%', '+'] {
+            for shape in [
+                format!("password{sep}hunter2zz"),
+                format!("bearer{sep}hunter2zz"),
+                format!("api key{sep}hunter2zz"),
+            ] {
+                assert!(value_has_credential_shape(&shape), "{shape}");
+                assert!(!bounded_echo(&shape).contains("hunter2zz"), "{shape}");
+                assert!(
+                    !bounded_detail(&shape, 256).contains("hunter2zz"),
+                    "{shape}"
+                );
+                assert!(!export_with(&shape).contains("hunter2zz"), "{shape}");
+                let preview =
+                    import_preview(&Config::new(), &import_line("note.text", &shape)).unwrap();
+                assert_eq!(preview.refused, vec!["note.text"], "{shape}");
+            }
+            let benign = format!("passage{sep}west");
+            assert_eq!(bounded_echo(&benign), benign, "{benign}");
+            assert!(!value_has_credential_shape(&benign), "{benign}");
+        }
+        // Benign twins: bare host, prose, joiner-split benign
+        // words carry no credential material.
+        for benign in [
+            "https://host.example/path",
+            "password policy updated",
+            "session timeout",
+            "cookie banner shown",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign}");
+            assert!(!value_has_credential_shape(benign), "{benign}");
+        }
+        // Leet-spelled credential keys stay sensitive in
+        // config judgement (`k3135` reads as `keys`); plain
+        // numbered item keys do not.
+        assert!(is_sensitive_key("display.k3135"));
+        assert!(!is_sensitive_key("display.item3135"));
+        assert!(!bounded_echo("keyboard\u{200b}layout").contains("[redacted]"));
+        assert!(!value_has_credential_shape("keyboard\u{200b}layout"));
     }
 }

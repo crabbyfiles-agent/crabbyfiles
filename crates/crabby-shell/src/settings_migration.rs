@@ -3055,8 +3055,12 @@ mod chief0641_tests {
         // order: export/parse keep the sorted unique list.
         let mut tombstones: Vec<String> = Vec::new();
         for i in (0..5_000).rev() {
-            tombstones.push(format!("display.k{i}"));
-            tombstones.push(format!("display.k{i}"));
+            // `item{i}`, not `k{i}`: some numbered k-keys
+            // leet-spell credential material (`k3135` reads
+            // as `keys`) and are rightly refused as
+            // tombstones by sensitive-key judgement.
+            tombstones.push(format!("display.item{i}"));
+            tombstones.push(format!("display.item{i}"));
         }
         let options = ExportOptions {
             pages: Some(BTreeSet::from([SettingsPage::Display])),
@@ -3077,6 +3081,6 @@ mod chief0641_tests {
         assert!(parsed
             .bundle
             .tombstones
-            .contains(&"display.k4999".to_string()));
+            .contains(&"display.item4999".to_string()));
     }
 }
