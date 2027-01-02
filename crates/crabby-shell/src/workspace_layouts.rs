@@ -3117,3 +3117,900 @@ mod path_echo_pin_tests {
         assert!(row.contains("\"/tmp\""), "{row}");
     }
 }
+
+// ---------------------------------------------------------------- layout digest + restore readiness
+//
+// Additive, non-visual planners beside the diff/restore
+// planner above: a counts-first digest of one layout, and a
+// pre-flight readiness verdict (would a restore have anything
+// to do, and what would fall back or be skipped) that a host
+// can show before committing to `plan_restore`. Pure reads;
+// names/app ids pass through the shared display sanitiser and
+// are capped, reasons are fixed strings (untrusted text is
+// never echoed), and every input scan is bounded so a forged
+// layout/catalogue cannot make planning quadratic.
+
+/// Most placements one digest/readiness scan reads. Past this
+/// the result says `truncated` instead of pretending to be
+/// whole (a valid layout holds at most
+/// [`MAX_PLACEMENTS_PER_LAYOUT`]).
+pub const MAX_LAYOUT_PLAN_SCAN: usize = 512;
+/// Most live windows / installed apps one readiness scan reads.
+pub const MAX_LAYOUT_LIVE_SCAN: usize = 4_096;
+/// Most monitors one readiness scan reads.
+pub const MAX_LAYOUT_MONITOR_SCAN: usize = 64;
+/// Most app labels a layout digest carries.
+pub const MAX_LAYOUT_DIGEST_APPS: usize = 24;
+const MAX_LAYOUT_LABEL_CHARS: usize = 64;
+
+fn layout_label(raw: &str) -> Option<String> {
+    let label = crabby_wm::sanitize_display_text(raw, MAX_LAYOUT_LABEL_CHARS);
+    (!label.is_empty()).then_some(label)
+}
+
+/// Canonical app key for readiness matching: trimmed,
+/// lowercased, 1..=128 chars, no control characters. The
+/// length probe is bounded, so a huge forged id is refused
+/// without walking it.
+fn layout_app_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().take(129).count() > 128
+        || trimmed.chars().take(128).any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_lowercase())
+}
+
+/// A placement is only handed to `validate` when its strings
+/// are short enough that validation itself stays bounded.
+fn placement_strings_bounded(p: &Placement) -> bool {
+    p.app_id.len() <= 512
+        && p.title_contains.as_ref().is_none_or(|t| t.len() <= 1_024)
+        && match &p.monitor {
+            MonitorRef::Named(name) => name.len() <= 512,
+            _ => true,
+        }
+}
+
+fn placement_is_valid(p: &Placement) -> bool {
+    placement_strings_bounded(p) && p.validate().is_ok()
+}
+
+/// Counts-first digest of one layout for list/overview
+/// surfaces. `placement_count` is the stored total;
+/// `scanned` is how many were actually judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutDigest {
+    /// Sanitised, capped layout name, or a fixed placeholder.
+    pub name: String,
+    pub placement_count: usize,
+    pub scanned: usize,
+    pub invalid_placements: usize,
+    pub distinct_apps: usize,
+    /// Distinct valid app labels, sorted and capped.
+    pub apps: Vec<String>,
+    /// (lowest, highest) workspace among valid placements.
+    pub workspace_span: Option<(usize, usize)>,
+    pub snap_placements: usize,
+    pub relative_placements: usize,
+    pub sticky_placements: usize,
+    pub always_on_top_placements: usize,
+    pub launch_if_missing_placements: usize,
+    pub focus_flagged: usize,
+    pub truncated: bool,
+}
+
+impl LayoutDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "layout: {} placement(s), {} distinct app(s), {} snap/{} relative, {} invalid{}",
+            self.placement_count,
+            self.distinct_apps,
+            self.snap_placements,
+            self.relative_placements,
+            self.invalid_placements,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn layout_digest(layout: &WorkspaceLayout) -> LayoutDigest {
+    let mut digest = LayoutDigest {
+        name: layout_label(&layout.name).unwrap_or_else(|| "unnamed layout".into()),
+        placement_count: layout.placements.len(),
+        scanned: 0,
+        invalid_placements: 0,
+        distinct_apps: 0,
+        apps: Vec::new(),
+        workspace_span: None,
+        snap_placements: 0,
+        relative_placements: 0,
+        sticky_placements: 0,
+        always_on_top_placements: 0,
+        launch_if_missing_placements: 0,
+        focus_flagged: 0,
+        truncated: layout.placements.len() > MAX_LAYOUT_PLAN_SCAN,
+    };
+    let mut app_keys: BTreeSet<String> = BTreeSet::new();
+    for p in layout.placements.iter().take(MAX_LAYOUT_PLAN_SCAN) {
+        digest.scanned += 1;
+        if !placement_is_valid(p) {
+            digest.invalid_placements = digest.invalid_placements.saturating_add(1);
+            continue;
+        }
+        if let Some(key) = layout_app_key(&p.app_id) {
+            if app_keys.insert(key) {
+                if let Some(label) = layout_label(&p.app_id) {
+                    if digest.apps.len() < MAX_LAYOUT_DIGEST_APPS {
+                        digest.apps.push(label);
+                    } else {
+                        digest.truncated = true;
+                    }
+                }
+            }
+        }
+        digest.workspace_span = Some(match digest.workspace_span {
+            None => (p.workspace, p.workspace),
+            Some((lo, hi)) => (lo.min(p.workspace), hi.max(p.workspace)),
+        });
+        match p.geometry {
+            PlacementGeometry::Snap(_) => {
+                digest.snap_placements = digest.snap_placements.saturating_add(1)
+            }
+            PlacementGeometry::Relative(_) => {
+                digest.relative_placements = digest.relative_placements.saturating_add(1)
+            }
+        }
+        if p.sticky {
+            digest.sticky_placements = digest.sticky_placements.saturating_add(1);
+        }
+        if p.always_on_top {
+            digest.always_on_top_placements = digest.always_on_top_placements.saturating_add(1);
+        }
+        if p.launch_if_missing {
+            digest.launch_if_missing_placements =
+                digest.launch_if_missing_placements.saturating_add(1);
+        }
+        if p.focus_after_restore {
+            digest.focus_flagged = digest.focus_flagged.saturating_add(1);
+        }
+    }
+    digest.distinct_apps = app_keys.len();
+    digest.apps.sort();
+    digest
+}
+
+/// Pre-flight verdict for restoring a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutReadiness {
+    /// Every valid placement matches a live window or an
+    /// installed app, with no fallbacks.
+    Ready,
+    /// Restorable, but something falls back, clamps, or skips.
+    ReadyWithWarnings,
+    /// Nothing restorable, or nowhere to restore onto.
+    /// Fails closed: the host should not start a restore.
+    Blocked,
+}
+
+impl LayoutReadiness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LayoutReadiness::Ready => "ready",
+            LayoutReadiness::ReadyWithWarnings => "ready-with-warnings",
+            LayoutReadiness::Blocked => "blocked",
+        }
+    }
+}
+
+/// App-level restore readiness. Matching is deliberately
+/// coarser than [`plan_restore`] (which also honours
+/// `title_contains` and occurrence order): this answers
+/// "is a restore worth starting, and what will not land
+/// cleanly", with fixed-string reasons only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutRestoreReadiness {
+    pub status: LayoutReadiness,
+    pub placements: usize,
+    pub matched_live: usize,
+    /// No live window, but the app is installed (launchable).
+    pub missing_installed: usize,
+    /// No live window and not installed (would skip).
+    pub missing_uninstalled: usize,
+    pub invalid_placements: usize,
+    /// Placements whose monitor would fall back to primary.
+    pub monitor_fallbacks: usize,
+    /// Placements past the last workspace (would clamp).
+    pub workspace_clamps: usize,
+    /// Placements `plan_restore` must title-match exactly.
+    pub title_filtered_placements: usize,
+    pub duplicate_live_reports: usize,
+    pub truncated: bool,
+    /// Fixed reason strings, never untrusted text.
+    pub reasons: Vec<&'static str>,
+}
+
+impl LayoutRestoreReadiness {
+    pub fn summary(&self) -> String {
+        format!(
+            "restore {}: {} matched, {} launchable, {} missing, {} invalid{}",
+            self.status.as_str(),
+            self.matched_live,
+            self.missing_installed,
+            self.missing_uninstalled,
+            self.invalid_placements,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn plan_layout_readiness(
+    layout: &WorkspaceLayout,
+    current: &[CurrentWindow],
+    monitors: &[MonitorProfile],
+    installed_apps: &BTreeSet<String>,
+    workspace_count: usize,
+) -> LayoutRestoreReadiness {
+    let truncated = layout.placements.len() > MAX_LAYOUT_PLAN_SCAN
+        || current.len() > MAX_LAYOUT_LIVE_SCAN
+        || monitors.len() > MAX_LAYOUT_MONITOR_SCAN
+        || installed_apps.len() > MAX_LAYOUT_LIVE_SCAN;
+    // Live app multiset; duplicate window ids count once.
+    let mut live: std::collections::HashMap<String, usize> = Default::default();
+    let mut seen_windows: BTreeSet<u64> = BTreeSet::new();
+    let mut duplicate_live_reports = 0usize;
+    for w in current.iter().take(MAX_LAYOUT_LIVE_SCAN) {
+        if !seen_windows.insert(w.id) {
+            duplicate_live_reports = duplicate_live_reports.saturating_add(1);
+            continue;
+        }
+        if let Some(key) = layout_app_key(&w.app_id) {
+            *live.entry(key).or_insert(0) += 1;
+        }
+    }
+    let installed: BTreeSet<String> = installed_apps
+        .iter()
+        .take(MAX_LAYOUT_LIVE_SCAN)
+        .filter_map(|app| layout_app_key(app))
+        .collect();
+    let monitor_names: BTreeSet<&str> = monitors
+        .iter()
+        .take(MAX_LAYOUT_MONITOR_SCAN)
+        .map(|m| m.name.trim())
+        .collect();
+    let monitor_count = monitors.len().min(MAX_LAYOUT_MONITOR_SCAN);
+
+    let mut out = LayoutRestoreReadiness {
+        status: LayoutReadiness::Blocked,
+        placements: 0,
+        matched_live: 0,
+        missing_installed: 0,
+        missing_uninstalled: 0,
+        invalid_placements: 0,
+        monitor_fallbacks: 0,
+        workspace_clamps: 0,
+        title_filtered_placements: 0,
+        duplicate_live_reports,
+        truncated: false,
+        reasons: Vec::new(),
+    };
+    for p in layout.placements.iter().take(MAX_LAYOUT_PLAN_SCAN) {
+        out.placements += 1;
+        if !placement_is_valid(p) {
+            out.invalid_placements = out.invalid_placements.saturating_add(1);
+            continue;
+        }
+        if p.title_contains.is_some() {
+            out.title_filtered_placements = out.title_filtered_placements.saturating_add(1);
+        }
+        let monitor_falls_back = match &p.monitor {
+            MonitorRef::Primary => monitor_count == 0,
+            MonitorRef::Index(i) => *i >= monitor_count,
+            MonitorRef::Named(name) => !monitor_names.contains(name.trim()),
+        };
+        if monitor_falls_back {
+            out.monitor_fallbacks = out.monitor_fallbacks.saturating_add(1);
+        }
+        if p.workspace >= workspace_count {
+            out.workspace_clamps = out.workspace_clamps.saturating_add(1);
+        }
+        match layout_app_key(&p.app_id) {
+            Some(key) => {
+                if let Some(count) = live.get_mut(&key) {
+                    if *count > 0 {
+                        *count -= 1;
+                        out.matched_live = out.matched_live.saturating_add(1);
+                        continue;
+                    }
+                }
+                if installed.contains(&key) {
+                    out.missing_installed = out.missing_installed.saturating_add(1);
+                } else {
+                    out.missing_uninstalled = out.missing_uninstalled.saturating_add(1);
+                }
+            }
+            None => {
+                out.invalid_placements = out.invalid_placements.saturating_add(1);
+            }
+        }
+    }
+    out.truncated = truncated;
+    let restorable = out.matched_live.saturating_add(out.missing_installed);
+    if workspace_count == 0 {
+        out.reasons.push("no workspaces to restore onto");
+    }
+    if monitor_count == 0 {
+        out.reasons.push("no monitors connected");
+    }
+    if restorable == 0 {
+        out.reasons
+            .push("no placement matches a live or installed app");
+    }
+    if out.invalid_placements > 0 {
+        out.reasons.push("invalid placements would be skipped");
+    }
+    if out.missing_uninstalled > 0 {
+        out.reasons.push("missing apps are not installed");
+    }
+    if out.monitor_fallbacks > 0 {
+        out.reasons.push("some monitors would fall back to primary");
+    }
+    if out.workspace_clamps > 0 {
+        out.reasons.push("some workspaces would clamp to the last");
+    }
+    if out.title_filtered_placements > 0 {
+        out.reasons
+            .push("title-filtered placements need exact matching");
+    }
+    if out.duplicate_live_reports > 0 {
+        out.reasons.push("duplicate live window reports ignored");
+    }
+    if truncated {
+        out.reasons.push("inputs exceeded scan caps");
+    }
+    out.status = if workspace_count == 0 || monitor_count == 0 || restorable == 0 {
+        LayoutReadiness::Blocked
+    } else if out.reasons.is_empty() {
+        LayoutReadiness::Ready
+    } else {
+        LayoutReadiness::ReadyWithWarnings
+    };
+    out
+}
+
+#[cfg(test)]
+mod layout_digest_readiness_tests {
+    use super::*;
+
+    fn rel() -> PlacementGeometry {
+        PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 1000))
+    }
+    fn layout(placements: Vec<Placement>) -> WorkspaceLayout {
+        WorkspaceLayout {
+            id: 7,
+            name: "Work".into(),
+            description: String::new(),
+            placements,
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        }
+    }
+    fn live(id: u64, app: &str) -> CurrentWindow {
+        CurrentWindow {
+            id,
+            app_id: app.into(),
+            title: format!("{app} window"),
+            workspace: 0,
+            monitor_index: 0,
+            rect: Geo::new(0, 0, 800, 600),
+            state: LayoutWindowState::Normal,
+            sticky: false,
+            always_on_top: false,
+        }
+    }
+    fn monitors() -> Vec<MonitorProfile> {
+        vec![MonitorProfile::new(
+            "DP-1",
+            Geo::new(0, 0, 1920, 1040),
+            true,
+        )]
+    }
+
+    #[test]
+    fn layout_digest_counts_span_and_hostile_name() {
+        let mut code = Placement::new("code", 0, PlacementGeometry::Snap(SnapZone::LeftHalf));
+        code.focus_after_restore = true;
+        let mut term = Placement::new("terminal", 2, rel());
+        term.sticky = true;
+        term.always_on_top = true;
+        let mut forged = Placement::new("code", 99, rel()); // workspace out of range
+        forged.launch_if_missing = false;
+        let mut l = layout(vec![code, term, forged]);
+        l.name = format!("evil\n\u{202e}spoof{}", "x".repeat(500));
+        let digest = layout_digest(&l);
+        assert!(
+            !digest.name.contains('\n') && !digest.name.contains('\u{202e}'),
+            "raw hostile name echoed: {:?}",
+            digest.name
+        );
+        assert!(digest.name.chars().count() <= MAX_LAYOUT_LABEL_CHARS + 1);
+        assert_eq!(
+            (
+                digest.placement_count,
+                digest.scanned,
+                digest.invalid_placements
+            ),
+            (3, 3, 1)
+        );
+        assert_eq!(digest.distinct_apps, 2);
+        assert_eq!(digest.apps, ["code", "terminal"]);
+        assert_eq!(digest.workspace_span, Some((0, 2)));
+        assert_eq!(
+            (
+                digest.snap_placements,
+                digest.relative_placements,
+                digest.sticky_placements,
+                digest.always_on_top_placements,
+                digest.focus_flagged
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(!digest.truncated);
+        assert!(digest.summary().contains("3 placement(s)"));
+    }
+
+    #[test]
+    fn layout_readiness_ready_warnings_and_blocked() {
+        let installed: BTreeSet<String> = ["terminal".to_string()].into_iter().collect();
+        // Ready: one live match, one launchable, no fallbacks.
+        let l = layout(vec![
+            Placement::new("code", 0, rel()),
+            Placement::new("terminal", 1, rel()),
+        ]);
+        let ready = plan_layout_readiness(&l, &[live(1, "code")], &monitors(), &installed, 4);
+        assert_eq!(ready.status, LayoutReadiness::Ready);
+        assert_eq!((ready.matched_live, ready.missing_installed), (1, 1));
+        assert!(ready.reasons.is_empty());
+
+        // Warnings: uninstalled app, missing monitor, clamped
+        // workspace, title filter, duplicate live report.
+        let mut browser = Placement::new("browser", 9, rel());
+        browser.monitor = MonitorRef::Named("HDMI-9".into());
+        browser.title_contains = Some("Docs".into());
+        let l = layout(vec![Placement::new("code", 0, rel()), browser]);
+        let warn = plan_layout_readiness(
+            &l,
+            &[live(1, "code"), live(1, "code")],
+            &monitors(),
+            &installed,
+            4,
+        );
+        assert_eq!(warn.status, LayoutReadiness::ReadyWithWarnings);
+        assert_eq!(
+            (
+                warn.missing_uninstalled,
+                warn.monitor_fallbacks,
+                warn.workspace_clamps,
+                warn.title_filtered_placements,
+                warn.duplicate_live_reports
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert!(
+            !format!("{warn:?}").contains("HDMI-9"),
+            "monitor name echoed"
+        );
+
+        // Blocked: nothing restorable, and nowhere to restore.
+        let l = layout(vec![Placement::new("browser", 0, rel())]);
+        let blocked = plan_layout_readiness(&l, &[], &monitors(), &installed, 4);
+        assert_eq!(blocked.status, LayoutReadiness::Blocked);
+        let blocked = plan_layout_readiness(&l, &[live(1, "browser")], &[], &installed, 0);
+        assert_eq!(blocked.status, LayoutReadiness::Blocked);
+        assert!(blocked.reasons.contains(&"no workspaces to restore onto"));
+    }
+
+    #[test]
+    fn layout_digest_and_readiness_bound_flooded_inputs() {
+        let placements: Vec<Placement> = (0..600)
+            .map(|i| Placement::new(&format!("app{i}"), 0, rel()))
+            .collect();
+        let l = layout(placements);
+        let digest = layout_digest(&l);
+        assert_eq!(digest.scanned, MAX_LAYOUT_PLAN_SCAN);
+        assert_eq!(digest.apps.len(), MAX_LAYOUT_DIGEST_APPS);
+        assert!(digest.truncated);
+
+        let current: Vec<CurrentWindow> = (0..5_000).map(|i| live(i, "code")).collect();
+        let installed: BTreeSet<String> = (0..5_000).map(|i| format!("app{i}")).collect();
+        let readiness = plan_layout_readiness(&l, &current, &monitors(), &installed, 4);
+        assert_eq!(readiness.placements, MAX_LAYOUT_PLAN_SCAN);
+        assert!(readiness.truncated);
+        assert_eq!(
+            readiness.matched_live + readiness.missing_installed + readiness.missing_uninstalled,
+            MAX_LAYOUT_PLAN_SCAN
+        );
+    }
+}
+
+// ---------------------------------------------------------------- layout search / catalog planners
+//
+// Additive, non-visual planners over a layout catalogue:
+// ranked layout search and a whole-catalogue digest. Pure reads;
+// results carry ids and counts only, never layout names,
+// descriptions, or app text. Every scan is bounded, forged
+// oversize strings are judged without walking them whole.
+
+/// Most layouts one catalogue scan reads (a valid store
+/// holds at most [`MAX_LAYOUTS`]).
+pub const MAX_LAYOUT_CATALOG_SCAN: usize = 256;
+/// Most hits one layout search returns.
+pub const MAX_LAYOUT_SEARCH_RESULTS: usize = 64;
+const MAX_LAYOUT_QUERY_CHARS: usize = 64;
+const MAX_LAYOUT_TEXT_PROBE_CHARS: usize = 256;
+const MAX_CATALOG_DISTINCT_APPS: usize = 512;
+
+fn layout_query_key(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().take(MAX_LAYOUT_QUERY_CHARS + 1).count() > MAX_LAYOUT_QUERY_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn layout_text_key(text: &str) -> (String, bool) {
+    let capped: String = text.chars().take(MAX_LAYOUT_TEXT_PROBE_CHARS).collect();
+    let truncated =
+        text.chars().take(MAX_LAYOUT_TEXT_PROBE_CHARS + 1).count() > MAX_LAYOUT_TEXT_PROBE_CHARS;
+    (capped.to_ascii_lowercase(), truncated)
+}
+
+/// A layout is only handed to `validate` when its strings
+/// are short enough that validation itself stays bounded.
+fn layout_strings_bounded(layout: &WorkspaceLayout) -> bool {
+    layout.name.len() <= 512
+        && layout.description.len() <= 2_048
+        && layout.placements.len() <= MAX_PLACEMENTS_PER_LAYOUT
+        && layout.placements.iter().all(placement_strings_bounded)
+}
+
+fn layout_is_valid(layout: &WorkspaceLayout) -> bool {
+    layout_strings_bounded(layout) && layout.validate().is_ok()
+}
+
+/// How one layout search hit matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutMatchKind {
+    ExactName,
+    NamePrefix,
+    NameContains,
+    AppContains,
+    DescriptionContains,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayoutSearchHit {
+    pub id: u64,
+    pub match_kind: LayoutMatchKind,
+    pub score: u8,
+    pub placement_count: usize,
+    pub restore_count: u64,
+}
+
+/// Ranked layout search result: ids only, the query and the
+/// matched text are never echoed back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutSearch {
+    pub hits: Vec<LayoutSearchHit>,
+    pub total: usize,
+    pub scanned: usize,
+    pub duplicate_reports: usize,
+    pub truncated: bool,
+    /// Empty/overlong/control query, or a zero limit.
+    pub refused: bool,
+}
+
+pub fn search_layouts(layouts: &[WorkspaceLayout], query: &str, limit: usize) -> LayoutSearch {
+    let mut out = LayoutSearch {
+        hits: Vec::new(),
+        total: layouts.len(),
+        scanned: 0,
+        duplicate_reports: 0,
+        truncated: layouts.len() > MAX_LAYOUT_CATALOG_SCAN,
+        refused: false,
+    };
+    let Some(needle) = layout_query_key(query) else {
+        out.refused = true;
+        return out;
+    };
+    if limit == 0 {
+        out.refused = true;
+        return out;
+    }
+    let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
+    for layout in layouts.iter().take(MAX_LAYOUT_CATALOG_SCAN) {
+        out.scanned += 1;
+        if !seen_ids.insert(layout.id) {
+            out.duplicate_reports = out.duplicate_reports.saturating_add(1);
+            continue;
+        }
+        let (name_key, name_truncated) = layout_text_key(&layout.name);
+        let (desc_key, desc_truncated) = layout_text_key(&layout.description);
+        out.truncated |= name_truncated || desc_truncated;
+        let matched = if name_key.trim() == needle {
+            Some((LayoutMatchKind::ExactName, 100))
+        } else if name_key.starts_with(&needle) {
+            Some((LayoutMatchKind::NamePrefix, 85))
+        } else if name_key.contains(&needle) {
+            Some((LayoutMatchKind::NameContains, 70))
+        } else if layout
+            .placements
+            .iter()
+            .take(MAX_PLACEMENTS_PER_LAYOUT)
+            .any(|p| {
+                placement_strings_bounded(p)
+                    && layout_app_key(&p.app_id).is_some_and(|key| key.contains(&needle))
+            })
+        {
+            Some((LayoutMatchKind::AppContains, 60))
+        } else if desc_key.contains(&needle) {
+            Some((LayoutMatchKind::DescriptionContains, 40))
+        } else {
+            None
+        };
+        if let Some((match_kind, score)) = matched {
+            out.hits.push(LayoutSearchHit {
+                id: layout.id,
+                match_kind,
+                score,
+                placement_count: layout.placements.len(),
+                restore_count: layout.restore_count,
+            });
+        }
+    }
+    // Rank, then most-restored, then id for determinism.
+    out.hits.sort_by_key(|hit| {
+        (
+            std::cmp::Reverse(hit.score),
+            std::cmp::Reverse(hit.restore_count),
+            hit.id,
+        )
+    });
+    out.hits.truncate(limit.min(MAX_LAYOUT_SEARCH_RESULTS));
+    out
+}
+
+/// Whole-catalogue digest for overview/status surfaces.
+/// Counts only; no layout name or app text is carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutCatalogDigest {
+    pub total: usize,
+    pub scanned: usize,
+    pub empty_layouts: usize,
+    pub hotkey_bound: usize,
+    pub never_restored: usize,
+    pub invalid_layouts: usize,
+    pub duplicate_names: usize,
+    pub duplicate_ids: usize,
+    pub total_placements: u64,
+    /// Distinct valid app keys, capped (see `truncated`).
+    pub distinct_apps: usize,
+    /// Layouts not modified within the stale window.
+    pub stale_layouts: usize,
+    /// Most-restored layout id (ties: lowest id).
+    pub most_restored: Option<u64>,
+    pub most_restored_count: u64,
+    pub truncated: bool,
+}
+
+impl LayoutCatalogDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "layout catalogue: {} layout(s), {} placement(s), {} distinct app(s), {} never restored, {} invalid{}",
+            self.scanned,
+            self.total_placements,
+            self.distinct_apps,
+            self.never_restored,
+            self.invalid_layouts,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn layout_catalog_digest(
+    layouts: &[WorkspaceLayout],
+    now_unix: i64,
+    stale_after_secs: i64,
+) -> LayoutCatalogDigest {
+    let mut digest = LayoutCatalogDigest {
+        total: layouts.len(),
+        scanned: 0,
+        empty_layouts: 0,
+        hotkey_bound: 0,
+        never_restored: 0,
+        invalid_layouts: 0,
+        duplicate_names: 0,
+        duplicate_ids: 0,
+        total_placements: 0,
+        distinct_apps: 0,
+        stale_layouts: 0,
+        most_restored: None,
+        most_restored_count: 0,
+        truncated: layouts.len() > MAX_LAYOUT_CATALOG_SCAN,
+    };
+    let mut seen_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut app_keys: BTreeSet<String> = BTreeSet::new();
+    for layout in layouts.iter().take(MAX_LAYOUT_CATALOG_SCAN) {
+        digest.scanned += 1;
+        if !seen_ids.insert(layout.id) {
+            digest.duplicate_ids = digest.duplicate_ids.saturating_add(1);
+            continue;
+        }
+        let (name_key, name_truncated) = layout_text_key(layout.name.trim());
+        digest.truncated |= name_truncated;
+        if !name_key.is_empty() && !seen_names.insert(name_key) {
+            digest.duplicate_names = digest.duplicate_names.saturating_add(1);
+        }
+        if layout.placements.is_empty() {
+            digest.empty_layouts = digest.empty_layouts.saturating_add(1);
+        }
+        if layout.hotkey.is_some() {
+            digest.hotkey_bound = digest.hotkey_bound.saturating_add(1);
+        }
+        if layout.last_restored_unix.is_none() && layout.restore_count == 0 {
+            digest.never_restored = digest.never_restored.saturating_add(1);
+        }
+        if stale_after_secs >= 0
+            && layout.modified_unix > 0
+            && layout.modified_unix <= now_unix
+            && now_unix.saturating_sub(layout.modified_unix) > stale_after_secs
+        {
+            digest.stale_layouts = digest.stale_layouts.saturating_add(1);
+        }
+        let better = layout.restore_count > digest.most_restored_count
+            || (layout.restore_count == digest.most_restored_count
+                && layout.restore_count > 0
+                && digest.most_restored.is_some_and(|id| layout.id < id));
+        if better {
+            digest.most_restored = Some(layout.id);
+            digest.most_restored_count = layout.restore_count;
+        }
+        if !layout_is_valid(layout) {
+            digest.invalid_layouts = digest.invalid_layouts.saturating_add(1);
+            continue;
+        }
+        digest.total_placements = digest
+            .total_placements
+            .saturating_add(layout.placements.len() as u64);
+        for p in &layout.placements {
+            if let Some(key) = layout_app_key(&p.app_id) {
+                if app_keys.len() < MAX_CATALOG_DISTINCT_APPS {
+                    app_keys.insert(key);
+                } else if !app_keys.contains(&key) {
+                    digest.truncated = true;
+                }
+            }
+        }
+    }
+    digest.distinct_apps = app_keys.len();
+    digest
+}
+
+#[cfg(test)]
+mod layout_search_catalog_tests {
+    use super::*;
+
+    fn rel() -> PlacementGeometry {
+        PlacementGeometry::Relative(RelativeGeo::new(0, 0, 500, 1000))
+    }
+    fn layout(id: u64, name: &str, apps: &[&str]) -> WorkspaceLayout {
+        WorkspaceLayout {
+            id,
+            name: name.into(),
+            description: String::new(),
+            placements: apps
+                .iter()
+                .map(|app| Placement::new(app, 0, rel()))
+                .collect(),
+            hotkey: None,
+            created_unix: 0,
+            modified_unix: 0,
+            last_restored_unix: None,
+            restore_count: 0,
+        }
+    }
+
+    #[test]
+    fn layout_search_ranks_by_name_app_description() {
+        let mut work = layout(1, "Work", &["code", "terminal"]);
+        work.restore_count = 5;
+        let mut workshop = layout(2, "Workshop", &["browser"]);
+        workshop.description = "weekend workbench".into();
+        let mut dup = layout(1, "Work copy", &["code"]);
+        dup.restore_count = 99;
+        let layouts = vec![work, workshop, dup];
+        let search = search_layouts(&layouts, "WORK", 64);
+        assert!(!search.refused);
+        assert_eq!(search.duplicate_reports, 1);
+        let ids: Vec<u64> = search.hits.iter().map(|h| h.id).collect();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(search.hits[0].match_kind, LayoutMatchKind::ExactName);
+        assert_eq!(search.hits[1].match_kind, LayoutMatchKind::NamePrefix);
+        // App and description matches rank below name matches.
+        let search = search_layouts(&layouts, "terminal", 64);
+        assert_eq!(search.hits[0].match_kind, LayoutMatchKind::AppContains);
+        let search = search_layouts(&layouts, "workbench", 64);
+        assert_eq!(
+            search.hits[0].match_kind,
+            LayoutMatchKind::DescriptionContains
+        );
+        assert!(!format!("{search:?}").contains("Workshop"));
+        for bad in ["", "a\nb"] {
+            assert!(search_layouts(&layouts, bad, 8).refused);
+        }
+        assert!(search_layouts(&layouts, &"x".repeat(65), 8).refused);
+        assert!(search_layouts(&layouts, "work", 0).refused);
+    }
+
+    #[test]
+    fn layout_catalog_digest_counts_and_protects_text() {
+        let now = 1_000_000;
+        let mut work = layout(2, "Work", &["code", "terminal"]);
+        work.modified_unix = now - 900_000;
+        work.restore_count = 7;
+        work.last_restored_unix = Some(now - 10);
+        let mut dupe_name = layout(1, "work", &["code"]);
+        dupe_name.restore_count = 7; // tie: lowest id wins
+        let empty = layout(3, "Empty", &[]);
+        let mut invalid = layout(4, "Bad", &["code"]);
+        invalid.placements[0].workspace = 99;
+        let mut hostile = layout(5, "evil\n\u{202e}spoof", &["browser"]);
+        hostile.description = "x".repeat(5_000);
+        let layouts = vec![
+            work,
+            dupe_name,
+            empty,
+            invalid,
+            hostile,
+            layout(2, "Again", &[]),
+        ];
+        let digest = layout_catalog_digest(&layouts, now, 100_000);
+        assert_eq!((digest.total, digest.scanned), (6, 6));
+        assert_eq!(digest.duplicate_ids, 1);
+        assert_eq!(digest.duplicate_names, 1);
+        assert_eq!(digest.empty_layouts, 1);
+        assert_eq!(digest.never_restored, 3);
+        assert_eq!(digest.stale_layouts, 1);
+        assert_eq!(digest.most_restored, Some(1));
+        assert_eq!(digest.most_restored_count, 7);
+        // Invalid layouts contribute no placements/apps.
+        assert_eq!(digest.invalid_layouts, 2);
+        assert_eq!(digest.total_placements, 3);
+        assert_eq!(digest.distinct_apps, 2);
+        assert!(!format!("{digest:?}").contains("spoof"));
+        assert!(digest.summary().contains("6 layout(s)"));
+    }
+
+    #[test]
+    fn layout_catalogue_planners_bound_floods() {
+        let layouts: Vec<WorkspaceLayout> = (0..600)
+            .map(|i| layout(i, &format!("Layout {i}"), &["code"]))
+            .collect();
+        let search = search_layouts(&layouts, "layout", 10_000);
+        assert_eq!(search.scanned, MAX_LAYOUT_CATALOG_SCAN);
+        assert_eq!(search.hits.len(), MAX_LAYOUT_SEARCH_RESULTS);
+        assert!(search.truncated);
+        let digest = layout_catalog_digest(&layouts, 1_000_000, 10);
+        assert_eq!(digest.scanned, MAX_LAYOUT_CATALOG_SCAN);
+        assert!(digest.truncated);
+    }
+}

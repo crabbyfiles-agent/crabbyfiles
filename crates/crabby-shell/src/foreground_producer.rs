@@ -1465,3 +1465,360 @@ mod proof5_tests {
         assert_ne!(check_unit_text(text, &plan, &home), UnitCheck::Match);
     }
 }
+
+/// Additive producer digest, history, and transition
+/// planners.
+///
+pub mod producer_digest_planners {
+    use super::{ProducerFreshness, ProducerStatus, SeamState, UnitCheck};
+
+    /// Most history entries scanned (the newest ones).
+    pub const MAX_HISTORY_ENTRIES: usize = 256;
+    /// Age at or below which a stamp counts as fresh in a
+    /// digest, regardless of the caller's liveness bound.
+    pub const FRESH_AGE_SECS: u64 = 60;
+
+    /// Overall producer health as a digest reads it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProducerHealth {
+        /// Live producer, publishable seam, matching unit.
+        Healthy,
+        /// Nothing published yet and nothing blocked: the
+        /// normal pre-enable state.
+        Idle,
+        /// Something is off but a producer may recover or
+        /// be re-enabled: stale, gone, skewed, mismatched.
+        Degraded,
+        /// Publishing or judging is blocked outright:
+        /// blocked seam or unusable unit/seam.
+        Blocked,
+    }
+
+    impl ProducerHealth {
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                ProducerHealth::Healthy => "healthy",
+                ProducerHealth::Idle => "idle",
+                ProducerHealth::Degraded => "degraded",
+                ProducerHealth::Blocked => "blocked",
+            }
+        }
+    }
+
+    /// Counts/flags-only digest of one producer snapshot.
+    /// `error_present` records that an error string exists
+    /// without echoing it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProducerDigest {
+        pub health: ProducerHealth,
+        pub freshness: ProducerFreshness,
+        pub app_present: Option<bool>,
+        pub has_writer_pid: bool,
+        pub age_secs: Option<u64>,
+        pub overdue_secs: u64,
+        pub seam_blocked: bool,
+        pub unit_matches: bool,
+        pub error_present: bool,
+    }
+
+    impl ProducerDigest {
+        /// One token/count line; no status text is echoed.
+        pub fn summary_line(&self) -> String {
+            let app = match self.app_present {
+                Some(true) => "present",
+                Some(false) => "none",
+                None => "unknown",
+            };
+            let age = self
+                .age_secs
+                .map(|age| age.to_string())
+                .unwrap_or_else(|| "none".into());
+            format!(
+                "producer-digest health={} freshness={} app={app} writer={} \
+                 age-secs={age} overdue-secs={} seam-blocked={} unit-match={} error={}",
+                self.health.as_str(),
+                self.freshness.as_str(),
+                u8::from(self.has_writer_pid),
+                self.overdue_secs,
+                u8::from(self.seam_blocked),
+                u8::from(self.unit_matches),
+                u8::from(self.error_present),
+            )
+        }
+    }
+
+    /// Digest one snapshot against a maximum live age.
+    /// Seam/unit tokens outside the known vocabularies
+    /// read as not-blocked/not-matching, never echoed.
+    pub fn digest_producer(
+        status: &ProducerStatus,
+        seam: &SeamState,
+        unit: &UnitCheck,
+        max_age_secs: u64,
+    ) -> ProducerDigest {
+        let seam_blocked = seam.parent == "blocked" || seam.seam == "blocked";
+        let unit_matches = matches!(unit, UnitCheck::Match);
+        let health = if seam_blocked
+            || matches!(unit, UnitCheck::Unusable(_))
+            || status.freshness == ProducerFreshness::Unusable
+        {
+            ProducerHealth::Blocked
+        } else if status.freshness == ProducerFreshness::Live && unit_matches {
+            ProducerHealth::Healthy
+        } else if status.freshness == ProducerFreshness::Absent && matches!(unit, UnitCheck::Absent)
+        {
+            ProducerHealth::Idle
+        } else {
+            ProducerHealth::Degraded
+        };
+        ProducerDigest {
+            health,
+            freshness: status.freshness,
+            app_present: status.app_present,
+            has_writer_pid: status.writer_pid.is_some(),
+            age_secs: status.age_secs,
+            overdue_secs: status
+                .age_secs
+                .map(|age| age.saturating_sub(max_age_secs))
+                .unwrap_or(0),
+            seam_blocked,
+            unit_matches,
+            error_present: status.error.is_some(),
+        }
+    }
+
+    /// Digest of a status history (oldest first). Only
+    /// the newest [`MAX_HISTORY_ENTRIES`] entries are
+    /// scanned; `truncated` records the cut.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct ProducerHistoryDigest {
+        pub scanned: usize,
+        pub live: usize,
+        pub absent: usize,
+        pub writer_gone: usize,
+        pub stale_age: usize,
+        pub clock_skew: usize,
+        pub unusable: usize,
+        pub app_present: usize,
+        pub transitions: usize,
+        pub live_streak: usize,
+        pub truncated: bool,
+    }
+
+    /// Digest a status history in one bounded pass.
+    pub fn digest_producer_history(history: &[ProducerStatus]) -> ProducerHistoryDigest {
+        let start = history.len().saturating_sub(MAX_HISTORY_ENTRIES);
+        let window = &history[start..];
+        let mut digest = ProducerHistoryDigest {
+            scanned: window.len(),
+            truncated: start > 0,
+            ..ProducerHistoryDigest::default()
+        };
+        let mut previous: Option<ProducerFreshness> = None;
+        for status in window {
+            match status.freshness {
+                ProducerFreshness::Live => digest.live += 1,
+                ProducerFreshness::Absent => digest.absent += 1,
+                ProducerFreshness::WriterGone => digest.writer_gone += 1,
+                ProducerFreshness::StaleAge => digest.stale_age += 1,
+                ProducerFreshness::ClockSkew => digest.clock_skew += 1,
+                ProducerFreshness::Unusable => digest.unusable += 1,
+            }
+            if status.app_present == Some(true) {
+                digest.app_present += 1;
+            }
+            if previous.is_some_and(|prev| prev != status.freshness) {
+                digest.transitions += 1;
+            }
+            previous = Some(status.freshness);
+        }
+        digest.live_streak = window
+            .iter()
+            .rev()
+            .take_while(|status| status.freshness == ProducerFreshness::Live)
+            .count();
+        digest
+    }
+
+    /// One judged change between two snapshots. Writer
+    /// identity is reported only as changed/unchanged,
+    /// never as pid values.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProducerTransition {
+        FreshnessChanged {
+            from: ProducerFreshness,
+            to: ProducerFreshness,
+        },
+        AppPresenceChanged {
+            from: Option<bool>,
+            to: Option<bool>,
+        },
+        WriterChanged,
+        StampRefreshed,
+    }
+
+    impl ProducerTransition {
+        /// Whether this change is worth announcing to a
+        /// user-facing surface. Writer churn and routine
+        /// stamp refreshes are bookkeeping, not news.
+        pub fn should_announce(&self) -> bool {
+            matches!(
+                self,
+                ProducerTransition::FreshnessChanged { .. }
+                    | ProducerTransition::AppPresenceChanged { .. }
+            )
+        }
+    }
+
+    /// Plan the transitions between two snapshots, in a
+    /// fixed order. `StampRefreshed` means the age fell
+    /// back to fresh from beyond [`FRESH_AGE_SECS`].
+    pub fn plan_producer_transitions(
+        before: &ProducerStatus,
+        after: &ProducerStatus,
+    ) -> Vec<ProducerTransition> {
+        let mut transitions = Vec::new();
+        if before.freshness != after.freshness {
+            transitions.push(ProducerTransition::FreshnessChanged {
+                from: before.freshness,
+                to: after.freshness,
+            });
+        }
+        if before.app_present != after.app_present {
+            transitions.push(ProducerTransition::AppPresenceChanged {
+                from: before.app_present,
+                to: after.app_present,
+            });
+        }
+        if before.writer_pid != after.writer_pid {
+            transitions.push(ProducerTransition::WriterChanged);
+        }
+        if let (Some(before_age), Some(after_age)) = (before.age_secs, after.age_secs) {
+            if before_age > FRESH_AGE_SECS && after_age <= FRESH_AGE_SECS {
+                transitions.push(ProducerTransition::StampRefreshed);
+            }
+        }
+        transitions
+    }
+
+    /// One announcement line for the announce-worthy
+    /// transitions between two snapshots, or `None` when
+    /// nothing announce-worthy changed. Tokens only.
+    pub fn plan_producer_announcement(
+        before: &ProducerStatus,
+        after: &ProducerStatus,
+    ) -> Option<String> {
+        let transitions = plan_producer_transitions(before, after);
+        if !transitions.iter().any(|t| t.should_announce()) {
+            return None;
+        }
+        let app = match after.app_present {
+            Some(true) => "present",
+            Some(false) => "none",
+            None => "unknown",
+        };
+        Some(format!(
+            "foreground producer {} -> {} app={app}",
+            before.freshness.as_str(),
+            after.freshness.as_str()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod producer_digest_planner_tests {
+    use super::producer_digest_planners::*;
+    use super::*;
+
+    fn status(freshness: ProducerFreshness, age: Option<u64>) -> ProducerStatus {
+        ProducerStatus {
+            freshness,
+            app_present: Some(true),
+            writer_pid: Some(42),
+            age_secs: age,
+            error: None,
+        }
+    }
+
+    fn seam(parent: &'static str, seam: &'static str) -> SeamState {
+        SeamState {
+            parent,
+            seam,
+            blocked_reason: None,
+        }
+    }
+
+    #[test]
+    fn shell_scope_fg_digest_health_and_overdue() {
+        let healthy = digest_producer(
+            &status(ProducerFreshness::Live, Some(30)),
+            &seam("present", "present"),
+            &UnitCheck::Match,
+            DEFAULT_MAX_AGE_SECS,
+        );
+        assert_eq!(healthy.health, ProducerHealth::Healthy);
+        assert_eq!(healthy.overdue_secs, 0);
+        let mut stale = status(ProducerFreshness::StaleAge, Some(900));
+        stale.error = Some("x\n\u{1b}".repeat(1_000));
+        let degraded = digest_producer(
+            &stale,
+            &seam("present", "present"),
+            &UnitCheck::Mismatch("drift".into()),
+            DEFAULT_MAX_AGE_SECS,
+        );
+        assert_eq!(degraded.health, ProducerHealth::Degraded);
+        assert_eq!(degraded.overdue_secs, 900 - DEFAULT_MAX_AGE_SECS);
+        assert!(degraded.error_present);
+        let line = degraded.summary_line();
+        assert!(line.len() < 200 && !line.contains('\u{1b}'), "{line}");
+        let blocked = digest_producer(
+            &status(ProducerFreshness::Live, Some(1)),
+            &seam("blocked", "blocked"),
+            &UnitCheck::Match,
+            DEFAULT_MAX_AGE_SECS,
+        );
+        assert_eq!(blocked.health, ProducerHealth::Blocked);
+        let idle = digest_producer(
+            &status(ProducerFreshness::Absent, None),
+            &seam("missing", "absent"),
+            &UnitCheck::Absent,
+            DEFAULT_MAX_AGE_SECS,
+        );
+        assert_eq!(idle.health, ProducerHealth::Idle);
+    }
+
+    #[test]
+    fn shell_scope_fg_transitions_and_announcement() {
+        let before = status(ProducerFreshness::WriterGone, Some(300));
+        let mut after = status(ProducerFreshness::Live, Some(5));
+        after.writer_pid = Some(43);
+        let transitions = plan_producer_transitions(&before, &after);
+        assert_eq!(transitions.len(), 3);
+        assert!(transitions[0].should_announce());
+        assert!(transitions.contains(&ProducerTransition::WriterChanged));
+        assert!(transitions.contains(&ProducerTransition::StampRefreshed));
+        let line = plan_producer_announcement(&before, &after).unwrap();
+        assert!(line.contains("writer-gone -> live"), "{line}");
+        assert!(!line.contains("42") && !line.contains("43"), "{line}");
+        // Writer churn alone is not announce-worthy.
+        let mut churned = before.clone();
+        churned.writer_pid = Some(99);
+        assert_eq!(plan_producer_announcement(&before, &churned), None);
+    }
+
+    #[test]
+    fn shell_scope_fg_flood_history_is_capped_to_newest() {
+        let mut history: Vec<ProducerStatus> = (0..100_000)
+            .map(|_| status(ProducerFreshness::Absent, None))
+            .collect();
+        history.extend((0..3).map(|_| status(ProducerFreshness::Live, Some(1))));
+        let digest = digest_producer_history(&history);
+        assert_eq!(digest.scanned, MAX_HISTORY_ENTRIES);
+        assert!(digest.truncated);
+        assert_eq!(digest.live, 3);
+        assert_eq!(digest.absent, MAX_HISTORY_ENTRIES - 3);
+        assert_eq!(digest.transitions, 1);
+        assert_eq!(digest.live_streak, 3);
+        assert_eq!(digest.app_present, MAX_HISTORY_ENTRIES);
+    }
+}

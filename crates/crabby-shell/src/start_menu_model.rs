@@ -1369,3 +1369,407 @@ mod chief1111_tests {
         assert_eq!(pins.folders()[0].app_ids, ["term", "notes"]);
     }
 }
+
+// ---------------------------------------------------------------- search plan + digest
+//
+// Additive, non-visual planners for the panel/host layer: an
+// explained Start search (which tier each hit matched, whether
+// it is already pinned) and a counts-first digest of the pin
+// grid + Recommended store. Both are pure reads. Labels pass
+// through the shared display sanitiser and are capped; the
+// query text itself is never echoed back, and every scan is
+// bounded so a forged catalogue/store cannot make planning
+// quadratic or unbounded.
+
+/// Most catalogue entries one search plan scans.
+pub const MAX_START_SEARCH_SCAN: usize = 4_096;
+/// Longest query (chars, after trimming) a plan accepts;
+/// longer queries fail closed with no hits.
+pub const MAX_START_SEARCH_QUERY_CHARS: usize = 128;
+/// Most hits one search plan returns, whatever limit is asked.
+pub const MAX_START_SEARCH_HITS: usize = 64;
+/// Most labels a Start digest carries per section.
+pub const MAX_START_DIGEST_LABELS: usize = 24;
+const MAX_START_LABEL_CHARS: usize = 64;
+
+fn start_label(raw: &str) -> Option<String> {
+    let label = crabby_wm::sanitize_display_text(raw, MAX_START_LABEL_CHARS);
+    (!label.is_empty()).then_some(label)
+}
+
+/// Why a search hit matched, best first. Mirrors the tiers
+/// [`rank_start_search`] sorts by, named for display/audit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StartSearchTier {
+    Exact,
+    Prefix,
+    WordPrefix,
+    Substring,
+    Subsequence,
+}
+
+impl StartSearchTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartSearchTier::Exact => "exact",
+            StartSearchTier::Prefix => "prefix",
+            StartSearchTier::WordPrefix => "word-prefix",
+            StartSearchTier::Substring => "substring",
+            StartSearchTier::Subsequence => "subsequence",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartSearchHit {
+    pub app_id: String,
+    /// Sanitised, capped display label (never the raw text).
+    pub label: String,
+    pub tier: StartSearchTier,
+    /// Already on the pin grid (canonical id in the pinned set).
+    pub pinned: bool,
+}
+
+/// Explained Start search: ranked hits plus honest scan
+/// accounting. `rejected_query` means the query was empty,
+/// over-long, or carried control characters and nothing was
+/// scanned (fail closed, query never echoed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartSearchPlan {
+    pub hits: Vec<StartSearchHit>,
+    pub scanned: usize,
+    pub skipped_invalid: usize,
+    pub duplicates: usize,
+    pub truncated: bool,
+    pub rejected_query: bool,
+}
+
+impl StartSearchPlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} hit(s) from {} scanned ({} invalid, {} duplicate(s){}{})",
+            self.hits.len(),
+            self.scanned,
+            self.skipped_invalid,
+            self.duplicates,
+            if self.truncated { ", truncated" } else { "" },
+            if self.rejected_query {
+                ", query rejected"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// Plan a Start search over `apps`: same ranking as
+/// [`rank_start_search`], but each hit names its tier and pin
+/// state, invalid/duplicate catalogue entries are counted
+/// instead of silently dropped, and the scan/hit counts are
+/// capped. `pinned_ids` holds canonical app ids.
+pub fn plan_start_search(
+    query: &str,
+    apps: &[AllApp],
+    pinned_ids: &BTreeSet<String>,
+    limit: usize,
+) -> StartSearchPlan {
+    let trimmed = query.trim();
+    // Bounded length/control probe: never walk a huge query.
+    let mut query_chars = 0usize;
+    let mut has_control = false;
+    for c in trimmed.chars().take(MAX_START_SEARCH_QUERY_CHARS + 1) {
+        query_chars += 1;
+        has_control |= c.is_control();
+    }
+    if query_chars == 0 || query_chars > MAX_START_SEARCH_QUERY_CHARS || has_control {
+        return StartSearchPlan {
+            rejected_query: true,
+            ..Default::default()
+        };
+    }
+    let q = trimmed.to_lowercase();
+    let mut plan = StartSearchPlan {
+        truncated: apps.len() > MAX_START_SEARCH_SCAN,
+        ..Default::default()
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut scored: Vec<(StartSearchTier, String, StartSearchHit)> = Vec::new();
+    for app in apps.iter().take(MAX_START_SEARCH_SCAN) {
+        plan.scanned += 1;
+        let (Some(app_id), Some(label)) = (clean_id(&app.app_id), start_label(&app.label)) else {
+            plan.skipped_invalid = plan.skipped_invalid.saturating_add(1);
+            continue;
+        };
+        if !seen.insert(app_id.clone()) {
+            plan.duplicates = plan.duplicates.saturating_add(1);
+            continue;
+        }
+        let folded = label.to_lowercase();
+        let tier = if folded == q {
+            StartSearchTier::Exact
+        } else if folded.starts_with(&q) {
+            StartSearchTier::Prefix
+        } else if folded.split_whitespace().any(|w| w.starts_with(&q)) {
+            StartSearchTier::WordPrefix
+        } else if folded.contains(&q) {
+            StartSearchTier::Substring
+        } else if is_subsequence(&q, &folded) {
+            StartSearchTier::Subsequence
+        } else {
+            continue;
+        };
+        let pinned = pinned_ids.contains(&app_id);
+        scored.push((
+            tier,
+            folded,
+            StartSearchHit {
+                app_id,
+                label,
+                tier,
+                pinned,
+            },
+        ));
+    }
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.app_id.cmp(&b.2.app_id))
+    });
+    scored.truncate(limit.min(MAX_START_SEARCH_HITS));
+    plan.hits = scored.into_iter().map(|(_, _, hit)| hit).collect();
+    plan
+}
+
+/// Counts-first digest of the pin grid + Recommended store
+/// for status/overview surfaces. Labels are sanitised and
+/// capped per section; `truncated` says a cap was hit (or the
+/// store held more than its own documented maxima, which only
+/// a forged store can do).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartDigest {
+    pub layout: StartLayout,
+    pub pin_count: usize,
+    pub folder_count: usize,
+    pub folder_app_count: usize,
+    /// Top-level grid cells (apps + folders) in display order.
+    pub top_level_cells: usize,
+    pub visible_pin_slots: usize,
+    /// Cells past the layout's visible slots (scroll region).
+    pub overflow_cells: usize,
+    pub recommended_apps: usize,
+    pub recommended_documents: usize,
+    pub recommended_folders: usize,
+    pub dismissed_count: usize,
+    pub blocked_count: usize,
+    pub pin_labels: Vec<String>,
+    pub folder_labels: Vec<String>,
+    pub truncated: bool,
+}
+
+impl StartDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "start {}: {} pin(s), {} folder(s) holding {} app(s), {} cell(s) ({} overflow), recommended {} app(s)/{} document(s)/{} folder(s), {} dismissed, {} blocked{}",
+            self.layout.as_str(),
+            self.pin_count,
+            self.folder_count,
+            self.folder_app_count,
+            self.top_level_cells,
+            self.overflow_cells,
+            self.recommended_apps,
+            self.recommended_documents,
+            self.recommended_folders,
+            self.dismissed_count,
+            self.blocked_count,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+}
+
+pub fn start_digest(pins: &StartPins, recommended: &Recommended) -> StartDigest {
+    let mut truncated = pins.pins.len() > MAX_START_PINS
+        || pins.folders.len() > MAX_FOLDERS
+        || pins.order.len() > MAX_START_PINS + MAX_FOLDERS
+        || recommended.items.len() > MAX_RECENTS
+        || recommended.dismissed.len() > MAX_DISMISSED
+        || recommended.blocked.len() > MAX_BLOCKED;
+    let mut folder_app_count = 0usize;
+    for folder in pins.folders.iter().take(MAX_FOLDERS) {
+        if folder.app_ids.len() > MAX_FOLDER_APPS {
+            truncated = true;
+        }
+        folder_app_count =
+            folder_app_count.saturating_add(folder.app_ids.len().min(MAX_FOLDER_APPS));
+    }
+    let (mut apps, mut documents, mut folders) = (0usize, 0usize, 0usize);
+    for item in recommended.items.iter().take(MAX_RECENTS) {
+        match item.kind {
+            RecentKind::App => apps = apps.saturating_add(1),
+            RecentKind::Document => documents = documents.saturating_add(1),
+            RecentKind::Folder => folders = folders.saturating_add(1),
+        }
+    }
+    let mut pin_labels: Vec<String> = Vec::new();
+    for pin in pins.pins.iter().take(MAX_START_PINS) {
+        if pin_labels.len() >= MAX_START_DIGEST_LABELS {
+            truncated = true;
+            break;
+        }
+        if let Some(label) = start_label(&pin.label) {
+            pin_labels.push(label);
+        }
+    }
+    let mut folder_labels: Vec<String> = Vec::new();
+    for folder in pins.folders.iter().take(MAX_FOLDERS) {
+        if folder_labels.len() >= MAX_START_DIGEST_LABELS {
+            truncated = true;
+            break;
+        }
+        if let Some(label) = start_label(&folder.name) {
+            folder_labels.push(label);
+        }
+    }
+    let top_level_cells = pins.order.len().min(MAX_START_PINS + MAX_FOLDERS);
+    let visible_pin_slots = pins.layout.visible_pins();
+    StartDigest {
+        layout: pins.layout,
+        pin_count: pins.pins.len().min(MAX_START_PINS),
+        folder_count: pins.folders.len().min(MAX_FOLDERS),
+        folder_app_count,
+        top_level_cells,
+        visible_pin_slots,
+        overflow_cells: top_level_cells.saturating_sub(visible_pin_slots),
+        recommended_apps: apps,
+        recommended_documents: documents,
+        recommended_folders: folders,
+        dismissed_count: recommended.dismissed.len().min(MAX_DISMISSED),
+        blocked_count: recommended.blocked.len().min(MAX_BLOCKED),
+        pin_labels,
+        folder_labels,
+        truncated,
+    }
+}
+
+#[cfg(test)]
+mod search_plan_digest_tests {
+    use super::*;
+
+    fn app(id: &str, label: &str) -> AllApp {
+        AllApp {
+            app_id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    #[test]
+    fn search_plan_tiers_pinned_dedupe_and_sanitised_labels() {
+        let apps = vec![
+            app("mail", "Mail"),
+            app("mailbox", "Mailbox"),
+            app("notes", "Notes Mail"),
+            app("gmail", "Gmail"),
+            app("m-a-i-l", "M A I L"),
+            app("mail", "Mail Again"),          // duplicate id
+            app("", "No Id"),                   // invalid
+            app("ghost", "\n\u{202e}\u{200f}"), // label sanitises away
+            app("evil", "Mail\n\u{202e}spoof"),
+        ];
+        let pinned: BTreeSet<String> = ["mailbox".to_string()].into_iter().collect();
+        let plan = plan_start_search("mail", &apps, &pinned, 10);
+        let hits: Vec<(&str, StartSearchTier, bool)> = plan
+            .hits
+            .iter()
+            .map(|h| (h.app_id.as_str(), h.tier, h.pinned))
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                ("mail", StartSearchTier::Exact, false),
+                ("evil", StartSearchTier::Prefix, false),
+                ("mailbox", StartSearchTier::Prefix, true),
+                ("notes", StartSearchTier::WordPrefix, false),
+                ("gmail", StartSearchTier::Substring, false),
+                ("m-a-i-l", StartSearchTier::Subsequence, false),
+            ]
+        );
+        assert_eq!(
+            (plan.scanned, plan.skipped_invalid, plan.duplicates),
+            (9, 2, 1)
+        );
+        assert!(!plan.truncated && !plan.rejected_query);
+        let evil = &plan.hits[1].label;
+        assert!(
+            !evil.contains('\n') && !evil.contains('\u{202e}'),
+            "raw hostile label echoed: {evil:?}"
+        );
+        // Rejected queries fail closed and are never echoed.
+        for query in ["", "   ", "a\nb", &"q".repeat(500)] {
+            let plan = plan_start_search(query, &apps, &pinned, 10);
+            assert!(plan.rejected_query && plan.hits.is_empty() && plan.scanned == 0);
+            assert!(!format!("{plan:?}").contains("qqqq"));
+        }
+    }
+
+    #[test]
+    fn search_plan_flood_caps_scan_and_hits() {
+        let apps: Vec<AllApp> = (0..5_000)
+            .map(|i| app(&format!("app{i}"), &format!("Mail {i}")))
+            .collect();
+        let plan = plan_start_search("mail", &apps, &BTreeSet::new(), usize::MAX);
+        assert_eq!(plan.scanned, MAX_START_SEARCH_SCAN);
+        assert_eq!(plan.hits.len(), MAX_START_SEARCH_HITS);
+        assert!(plan.truncated);
+        assert!(plan.hits.iter().all(|h| h.tier == StartSearchTier::Prefix));
+        // A zero limit is honoured, not widened.
+        let plan = plan_start_search("mail", &apps, &BTreeSet::new(), 0);
+        assert!(plan.hits.is_empty() && plan.scanned == MAX_START_SEARCH_SCAN);
+    }
+
+    #[test]
+    fn start_digest_counts_overflow_and_label_caps() {
+        let mut pins = StartPins::new();
+        for i in 0..30 {
+            pins.pin(&format!("app{i}"), &format!("App {i}")).unwrap();
+        }
+        pins.group("app0", "app1").unwrap();
+        let mut recommended = Recommended::new();
+        recommended.record_open("app2", "App 2", RecentKind::App, 100);
+        recommended.record_open("doc1", "Doc", RecentKind::Document, 100);
+        recommended.record_open("dir1", "Dir", RecentKind::Folder, 100);
+        recommended.dismiss("gone");
+        recommended.block("never");
+        let digest = start_digest(&pins, &recommended);
+        assert_eq!(digest.layout, StartLayout::Balanced);
+        assert_eq!(
+            (
+                digest.pin_count,
+                digest.folder_count,
+                digest.folder_app_count
+            ),
+            (30, 1, 2)
+        );
+        // 28 top-level apps + 1 folder cell; Balanced shows 18.
+        assert_eq!(
+            (
+                digest.top_level_cells,
+                digest.visible_pin_slots,
+                digest.overflow_cells
+            ),
+            (29, 18, 11)
+        );
+        assert_eq!(
+            (
+                digest.recommended_apps,
+                digest.recommended_documents,
+                digest.recommended_folders,
+                digest.dismissed_count,
+                digest.blocked_count
+            ),
+            (1, 1, 1, 1, 1)
+        );
+        assert_eq!(digest.pin_labels.len(), MAX_START_DIGEST_LABELS);
+        assert_eq!(digest.folder_labels.len(), 1);
+        assert!(digest.truncated, "label cap reported, not silent");
+        assert!(digest.summary().contains("30 pin(s)"));
+    }
+}

@@ -1533,3 +1533,318 @@ mod scope_tests {
         assert_eq!(TaskbarNav::new(&many).len(), MAX_NAV_ITEMS);
     }
 }
+
+// ---------------------------------------------------------------- scope: pin diff + recovery planners
+
+/// Counts-and-ids diff between two pin stores, for telling
+/// the user (or a sync peer) what a pin change actually did.
+/// Labels never appear: a relabelled pin contributes its id
+/// only, so user/app label text cannot leak into a summary.
+/// Both stores hold at most [`MAX_PINS`] pins, and positions
+/// resolve through hash maps, so the diff is linear.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinDiff {
+    pub added_ids: Vec<String>,
+    pub removed_ids: Vec<String>,
+    /// Kept pins whose index changed, in `after` order.
+    pub moved_ids: Vec<String>,
+    /// Kept pins whose label changed (ids only).
+    pub relabelled_ids: Vec<String>,
+    pub unchanged: usize,
+}
+
+impl PinDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added_ids.is_empty()
+            && self.removed_ids.is_empty()
+            && self.moved_ids.is_empty()
+            && self.relabelled_ids.is_empty()
+    }
+
+    /// One counts-only line; never echoes a pin label.
+    pub fn summary(&self) -> String {
+        format!(
+            "pins: {} added, {} removed, {} moved, {} relabelled, {} unchanged",
+            self.added_ids.len(),
+            self.removed_ids.len(),
+            self.moved_ids.len(),
+            self.relabelled_ids.len(),
+            self.unchanged
+        )
+    }
+}
+
+pub fn plan_pin_diff(before: &PinStore, after: &PinStore) -> PinDiff {
+    let before_pos: std::collections::HashMap<&str, (usize, &str)> = before
+        .pins()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.app_id.as_str(), (i, p.label.as_str())))
+        .collect();
+    let after_ids: std::collections::HashSet<&str> =
+        after.pins().iter().map(|p| p.app_id.as_str()).collect();
+    let mut diff = PinDiff::default();
+    for (i, pin) in after.pins().iter().enumerate() {
+        match before_pos.get(pin.app_id.as_str()) {
+            None => diff.added_ids.push(pin.app_id.clone()),
+            Some(&(was, label)) => {
+                let moved = was != i;
+                let relabelled = label != pin.label;
+                if moved {
+                    diff.moved_ids.push(pin.app_id.clone());
+                }
+                if relabelled {
+                    diff.relabelled_ids.push(pin.app_id.clone());
+                }
+                if !moved && !relabelled {
+                    diff.unchanged += 1;
+                }
+            }
+        }
+    }
+    for pin in before.pins() {
+        if !after_ids.contains(pin.app_id.as_str()) {
+            diff.removed_ids.push(pin.app_id.clone());
+        }
+    }
+    diff
+}
+
+/// Installed-id scan bound for recovery planning: far above
+/// any real app catalogue, far below an unbounded walk of a
+/// hostile list. Past it the plan reports truncation instead
+/// of pretending the unscanned tail was checked.
+pub const MAX_RECOVERY_INSTALLED_SCAN: usize = 8_192;
+/// Fallback-pin scan bound for recovery planning.
+pub const MAX_RECOVERY_FALLBACK_SCAN: usize = 256;
+
+/// Read-only recovery plan after an app catalogue change:
+/// which pins still resolve, which point at missing apps,
+/// and which fallback (e.g. shipped-default) pins could be
+/// restored into the free slots. Nothing is mutated; the
+/// host applies the plan through `pin`/`unpin` so every
+/// existing validation still runs. Summaries are counts
+/// only; restore candidates carry ids, never labels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinRecoveryPlan {
+    pub kept_ids: Vec<String>,
+    pub missing_ids: Vec<String>,
+    /// Fallback ids that are installed, not already pinned,
+    /// valid, deduplicated, and fit the free slots.
+    pub restore_ids: Vec<String>,
+    pub slots_free: usize,
+    /// The installed list ran past the scan bound, so a
+    /// "missing" pin may merely be unscanned.
+    pub installed_truncated: bool,
+    /// Fallback entries refused (invalid, duplicate, already
+    /// pinned, not installed, or past the scan bound).
+    pub fallback_refused: usize,
+}
+
+impl PinRecoveryPlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "pin recovery: {} kept, {} missing, {} restorable, {} slots free{}",
+            self.kept_ids.len(),
+            self.missing_ids.len(),
+            self.restore_ids.len(),
+            self.slots_free,
+            if self.installed_truncated {
+                ", installed list truncated"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+pub fn plan_pin_recovery(
+    store: &PinStore,
+    installed: &[&str],
+    fallback: &[Pin],
+) -> PinRecoveryPlan {
+    // Only stored pin ids and fallback ids can match, so one
+    // capped pass over the installed list against that set
+    // decides everything; no per-id rescan, no cleaning of
+    // irrelevant entries (a trimmed entry equal to a stored
+    // id is exactly what `clean_id` would map to it).
+    let mut wanted: std::collections::HashSet<&str> =
+        store.pins().iter().map(|p| p.app_id.as_str()).collect();
+    // Byte-length pre-check: never walk a megabyte id.
+    let fallback_ids: std::collections::HashSet<String> = fallback
+        .iter()
+        .take(MAX_RECOVERY_FALLBACK_SCAN)
+        .filter(|p| p.app_id.len() <= 128)
+        .filter_map(|p| clean_id(&p.app_id))
+        .collect();
+    for id in &fallback_ids {
+        wanted.insert(id.as_str());
+    }
+    let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let installed_truncated = installed.len() > MAX_RECOVERY_INSTALLED_SCAN;
+    for id in installed.iter().take(MAX_RECOVERY_INSTALLED_SCAN) {
+        let id = id.trim();
+        if wanted.contains(id) {
+            matched.insert(id);
+            if matched.len() == wanted.len() {
+                break;
+            }
+        }
+    }
+    let mut plan = PinRecoveryPlan {
+        installed_truncated,
+        ..PinRecoveryPlan::default()
+    };
+    for pin in store.pins() {
+        if matched.contains(pin.app_id.as_str()) {
+            plan.kept_ids.push(pin.app_id.clone());
+        } else {
+            plan.missing_ids.push(pin.app_id.clone());
+        }
+    }
+    // Free slots after the missing pins are dropped: the
+    // recovery the host would apply, not the current fill.
+    plan.slots_free = MAX_PINS.saturating_sub(plan.kept_ids.len());
+    let pinned: std::collections::HashSet<&str> =
+        store.pins().iter().map(|p| p.app_id.as_str()).collect();
+    let mut seen_restore: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (index, pin) in fallback.iter().enumerate() {
+        if index >= MAX_RECOVERY_FALLBACK_SCAN {
+            plan.fallback_refused = plan
+                .fallback_refused
+                .saturating_add(fallback.len() - MAX_RECOVERY_FALLBACK_SCAN)
+                .min(MAX_RECOVERY_FALLBACK_SCAN);
+            break;
+        }
+        let judged = if pin.app_id.len() <= 128 && pin.label.len() <= 320 {
+            match (clean_id(&pin.app_id), clean_label(&pin.label, 80)) {
+                (Some(id), Some(_)) => Some(id),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match judged {
+            Some(id)
+                if !pinned.contains(id.as_str())
+                    && matched.contains(id.as_str())
+                    && plan.restore_ids.len() < plan.slots_free
+                    && seen_restore.insert(id.clone()) =>
+            {
+                plan.restore_ids.push(id);
+            }
+            _ => plan.fallback_refused += 1,
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod pin_diff_recovery_tests {
+    use super::*;
+
+    fn store(entries: &[(&str, &str)]) -> PinStore {
+        let mut s = PinStore::new();
+        for (id, label) in entries {
+            s.pin(id, label, None).unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn pin_diff_counts_added_removed_moved_relabelled() {
+        let before = store(&[
+            ("files", "Files"),
+            ("mail", "Mail"),
+            ("music", "Music"),
+            ("chat", "Chat"),
+        ]);
+        let after = store(&[
+            ("mail", "Mail"),
+            ("files", "File Manager"),
+            ("notes", "Notes"),
+            ("chat", "Chat"),
+        ]);
+        let diff = plan_pin_diff(&before, &after);
+        assert_eq!(diff.added_ids, ["notes"]);
+        assert_eq!(diff.removed_ids, ["music"]);
+        // mail 1->0 and files 0->1 moved; chat kept index 3.
+        assert_eq!(diff.moved_ids, ["mail", "files"]);
+        assert_eq!(diff.relabelled_ids, ["files"]);
+        assert_eq!(diff.unchanged, 1);
+        assert!(!diff.is_empty());
+        assert_eq!(
+            diff.summary(),
+            "pins: 1 added, 1 removed, 2 moved, 1 relabelled, 1 unchanged"
+        );
+        // Labels never echo into the summary.
+        assert!(!diff.summary().contains("File Manager"));
+    }
+
+    #[test]
+    fn pin_diff_identical_stores_is_empty() {
+        let s = store(&[("files", "Files"), ("mail", "Mail")]);
+        let diff = plan_pin_diff(&s, &s.clone());
+        assert!(diff.is_empty());
+        assert_eq!(diff.unchanged, 2);
+        let empty = plan_pin_diff(&PinStore::new(), &PinStore::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.unchanged, 0);
+    }
+
+    #[test]
+    fn pin_recovery_keeps_missing_and_restores_defaults() {
+        let s = store(&[("files", "Files"), ("gone", "Gone App")]);
+        let fallback = vec![
+            Pin {
+                app_id: "mail".into(),
+                label: "Mail".into(),
+            },
+            Pin {
+                app_id: "files".into(), // already pinned
+                label: "Files".into(),
+            },
+            Pin {
+                app_id: "mail".into(), // duplicate
+                label: "Mail Again".into(),
+            },
+            Pin {
+                app_id: "absent".into(), // not installed
+                label: "Absent".into(),
+            },
+            Pin {
+                app_id: "bad\nid".into(), // invalid
+                label: "Bad".into(),
+            },
+        ];
+        let plan = plan_pin_recovery(&s, &[" files ", "mail"], &fallback);
+        assert_eq!(plan.kept_ids, ["files"]);
+        assert_eq!(plan.missing_ids, ["gone"]);
+        assert_eq!(plan.restore_ids, ["mail"]);
+        assert_eq!(plan.slots_free, MAX_PINS - 1);
+        assert_eq!(plan.fallback_refused, 4);
+        assert!(!plan.installed_truncated);
+        assert!(!plan.summary().contains("Gone App"));
+    }
+
+    #[test]
+    fn pin_recovery_bounds_hostile_inputs() {
+        let s = store(&[("files", "Files")]);
+        // Installed list past the scan bound: truncation is
+        // reported, and the unscanned tail is not walked.
+        let mut installed: Vec<&str> = vec!["filler"; MAX_RECOVERY_INSTALLED_SCAN + 10];
+        installed.push("files");
+        let fallback: Vec<Pin> = (0..MAX_RECOVERY_FALLBACK_SCAN + 5)
+            .map(|i| Pin {
+                app_id: format!("app{i}"),
+                label: "App".into(),
+            })
+            .collect();
+        let plan = plan_pin_recovery(&s, &installed, &fallback);
+        assert!(plan.installed_truncated);
+        assert_eq!(plan.missing_ids, ["files"]);
+        assert!(plan.restore_ids.is_empty());
+        assert!(plan.fallback_refused <= MAX_RECOVERY_FALLBACK_SCAN);
+        assert!(plan.summary().contains("truncated"));
+    }
+}

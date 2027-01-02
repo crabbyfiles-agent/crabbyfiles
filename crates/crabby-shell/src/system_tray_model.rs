@@ -1609,3 +1609,330 @@ mod scope_tests {
         assert_eq!(empty.activate(&s, TrayClick::Primary), TrayAction::None);
     }
 }
+
+// ---------------------------------------------------------------- scope: overflow placement + announcement planners
+
+/// Where one tray icon lands for a given taskbar capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraySlot {
+    Taskbar,
+    Overflow,
+    Hidden,
+}
+
+/// Why an icon landed in its slot, so the overflow flyout can
+/// explain a demotion instead of silently reshuffling icons.
+/// Labels and tooltips never appear in a placement: ids only,
+/// matching [`TrayDigest::attention_ids`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayPlacementReason {
+    /// Needs-attention icon that earned a taskbar slot.
+    Attention,
+    /// Show-preference icon that fit in the remaining slots.
+    ShowPreference,
+    /// Needs-attention icon past the capacity limit: it leads
+    /// the overflow instead of disappearing.
+    AttentionOverflow,
+    /// Show-preference icon demoted by the capacity limit.
+    CapacityDemoted,
+    /// Overflow-preference icon in the overflow, as chosen.
+    OverflowPreference,
+    /// Hide-preference icon shown nowhere (it is not asking
+    /// for attention, which would have surfaced it).
+    HiddenPreference,
+}
+
+/// One icon's planned slot and its rank within that slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayPlacement {
+    pub id: String,
+    pub slot: TraySlot,
+    pub rank_in_slot: usize,
+    pub reason: TrayPlacementReason,
+}
+
+/// Read-only overflow/ordering plan for one capacity, derived
+/// from [`TrayStore::layout`] so it can never disagree with
+/// what renders. Placements are taskbar first, then overflow,
+/// then hidden, each in rendered (or registration) order.
+/// Capacity is capped at [`MAX_TRAY_ICONS`]: a forged huge
+/// capacity plans the same layout as a full tray.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayOverflowPlan {
+    pub capacity: usize,
+    pub placements: Vec<TrayPlacement>,
+    pub on_taskbar: usize,
+    pub in_overflow: usize,
+    pub hidden: usize,
+    /// Show-preference icons the capacity limit demoted.
+    pub demoted_show: usize,
+    /// Needs-attention icons that did not fit on the taskbar.
+    pub attention_in_overflow: usize,
+}
+
+pub fn plan_tray_overflow(store: &TrayStore, capacity: usize) -> TrayOverflowPlan {
+    let capacity = capacity.min(MAX_TRAY_ICONS);
+    let (bar, over) = store.layout(capacity);
+    let mut plan = TrayOverflowPlan {
+        capacity,
+        on_taskbar: bar.len(),
+        in_overflow: over.len(),
+        ..TrayOverflowPlan::default()
+    };
+    for (rank, icon) in bar.iter().enumerate() {
+        plan.placements.push(TrayPlacement {
+            id: icon.id.clone(),
+            slot: TraySlot::Taskbar,
+            rank_in_slot: rank,
+            reason: if icon.state == TrayState::NeedsAttention {
+                TrayPlacementReason::Attention
+            } else {
+                TrayPlacementReason::ShowPreference
+            },
+        });
+    }
+    for (rank, icon) in over.iter().enumerate() {
+        let reason = if icon.state == TrayState::NeedsAttention {
+            plan.attention_in_overflow += 1;
+            TrayPlacementReason::AttentionOverflow
+        } else if store.visibility(&icon.id) == TrayVisibility::Show {
+            plan.demoted_show += 1;
+            TrayPlacementReason::CapacityDemoted
+        } else {
+            TrayPlacementReason::OverflowPreference
+        };
+        plan.placements.push(TrayPlacement {
+            id: icon.id.clone(),
+            slot: TraySlot::Overflow,
+            rank_in_slot: rank,
+            reason,
+        });
+    }
+    // Hidden icons render nowhere; they are exactly the
+    // registered icons layout placed in neither bucket.
+    // Membership is a hash set over at most MAX_TRAY_ICONS
+    // ids, never a rescan per icon.
+    let placed: std::collections::HashSet<String> =
+        plan.placements.iter().map(|p| p.id.clone()).collect();
+    for icon in store.icons() {
+        if !placed.contains(icon.id.as_str()) {
+            plan.placements.push(TrayPlacement {
+                id: icon.id.clone(),
+                slot: TraySlot::Hidden,
+                rank_in_slot: plan.hidden,
+                reason: TrayPlacementReason::HiddenPreference,
+            });
+            plan.hidden += 1;
+        }
+    }
+    plan
+}
+
+/// How urgently a tray change should be announced to assistive
+/// tech: only a rise in needs-attention icons interrupts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAnnouncementPriority {
+    /// Nothing worth announcing.
+    Quiet,
+    /// Counts changed without new attention demand.
+    Info,
+    /// More icons need attention than before.
+    Attention,
+}
+
+/// Counts-only announcement plan between two tray digests.
+/// The text carries numbers and fixed words only, so an icon
+/// label or tooltip (user/app text) can never leak into a
+/// live-region announcement. Counts from a forged digest are
+/// capped at [`MAX_TRAY_ICONS`] before they are spoken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayAnnouncement {
+    pub priority: TrayAnnouncementPriority,
+    pub needs_attention: usize,
+    pub attention_delta: i64,
+    pub in_overflow: usize,
+    pub hidden: usize,
+    pub text: String,
+}
+
+pub fn plan_tray_announcement(
+    previous: Option<&TrayDigest>,
+    next: &TrayDigest,
+) -> TrayAnnouncement {
+    let cap = |n: usize| n.min(MAX_TRAY_ICONS);
+    let needs_attention = cap(next.needs_attention);
+    let in_overflow = cap(next.in_overflow);
+    let hidden = cap(next.hidden);
+    let previous_attention = previous.map(|p| cap(p.needs_attention)).unwrap_or(0);
+    let attention_delta = needs_attention as i64 - previous_attention as i64;
+    let unchanged = previous.is_some_and(|p| {
+        cap(p.needs_attention) == needs_attention
+            && cap(p.in_overflow) == in_overflow
+            && cap(p.hidden) == hidden
+            && cap(p.active) == cap(next.active)
+    });
+    let priority = if attention_delta > 0 {
+        TrayAnnouncementPriority::Attention
+    } else if unchanged {
+        TrayAnnouncementPriority::Quiet
+    } else {
+        TrayAnnouncementPriority::Info
+    };
+    let text = if priority == TrayAnnouncementPriority::Quiet {
+        String::new()
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if needs_attention > 0 {
+            parts.push(format!(
+                "{needs_attention} need{} attention",
+                if needs_attention == 1 { "s" } else { "" }
+            ));
+        }
+        if in_overflow > 0 {
+            parts.push(format!("{in_overflow} in overflow"));
+        }
+        if hidden > 0 {
+            parts.push(format!("{hidden} hidden"));
+        }
+        if parts.is_empty() {
+            parts.push("tray quiet".to_string());
+        }
+        parts.join(", ")
+    };
+    TrayAnnouncement {
+        priority,
+        needs_attention,
+        attention_delta,
+        in_overflow,
+        hidden,
+        text,
+    }
+}
+
+#[cfg(test)]
+mod overflow_announcement_tests {
+    use super::*;
+
+    fn icon(id: &str, state: TrayState) -> TrayIcon {
+        TrayIcon {
+            id: id.into(),
+            app_id: format!("app-{id}"),
+            label: format!("Label {id}"),
+            tooltip: format!("secret tooltip {id}"),
+            state,
+            badge: 0,
+        }
+    }
+
+    fn store() -> TrayStore {
+        let mut s = TrayStore::new();
+        s.register(icon("sync", TrayState::Active)).unwrap();
+        s.register(icon("mail", TrayState::NeedsAttention)).unwrap();
+        s.register(icon("chat", TrayState::Passive)).unwrap();
+        s.register(icon("music", TrayState::Passive)).unwrap();
+        s.set_visibility("sync", TrayVisibility::Show);
+        s.set_visibility("chat", TrayVisibility::Show);
+        s.set_visibility("music", TrayVisibility::Hide);
+        s
+    }
+
+    #[test]
+    fn overflow_plan_explains_each_placement() {
+        let plan = plan_tray_overflow(&store(), 2);
+        assert_eq!(plan.capacity, 2);
+        assert_eq!((plan.on_taskbar, plan.in_overflow, plan.hidden), (2, 1, 1));
+        // mail (attention) + sync (show) fit; chat is demoted
+        // by capacity, music is hidden by preference.
+        assert_eq!(plan.demoted_show, 1);
+        assert_eq!(plan.attention_in_overflow, 0);
+        let slots: Vec<(&str, TraySlot, TrayPlacementReason)> = plan
+            .placements
+            .iter()
+            .map(|p| (p.id.as_str(), p.slot, p.reason))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                ("mail", TraySlot::Taskbar, TrayPlacementReason::Attention),
+                (
+                    "sync",
+                    TraySlot::Taskbar,
+                    TrayPlacementReason::ShowPreference
+                ),
+                (
+                    "chat",
+                    TraySlot::Overflow,
+                    TrayPlacementReason::CapacityDemoted
+                ),
+                (
+                    "music",
+                    TraySlot::Hidden,
+                    TrayPlacementReason::HiddenPreference
+                ),
+            ]
+        );
+        assert_eq!(plan.placements[2].rank_in_slot, 0);
+    }
+
+    #[test]
+    fn overflow_plan_caps_capacity_and_leads_with_attention() {
+        let s = store();
+        // Zero capacity: attention leads overflow, nothing hides
+        // that layout would show.
+        let plan = plan_tray_overflow(&s, 0);
+        assert_eq!(plan.on_taskbar, 0);
+        assert_eq!(plan.attention_in_overflow, 1);
+        assert_eq!(plan.placements[0].id, "mail");
+        assert_eq!(
+            plan.placements[0].reason,
+            TrayPlacementReason::AttentionOverflow
+        );
+        // A forged huge capacity caps at a full tray.
+        let plan = plan_tray_overflow(&s, usize::MAX);
+        assert_eq!(plan.capacity, MAX_TRAY_ICONS);
+        assert_eq!(plan.on_taskbar, 3);
+        assert_eq!(plan.hidden, 1);
+        let empty = plan_tray_overflow(&TrayStore::new(), 4);
+        assert!(empty.placements.is_empty());
+    }
+
+    #[test]
+    fn announcement_prioritises_new_attention_counts_only() {
+        let s = store();
+        let next = TrayDigest::of(&s, 2);
+        let first = plan_tray_announcement(None, &next);
+        assert_eq!(first.priority, TrayAnnouncementPriority::Attention);
+        assert_eq!(first.attention_delta, 1);
+        assert_eq!(first.text, "1 needs attention, 1 in overflow, 1 hidden");
+        // Counts and fixed words only: no label/tooltip text.
+        assert!(!first.text.contains("Label"));
+        assert!(!first.text.contains("secret"));
+        // Same digest again: quiet, empty text.
+        let again = plan_tray_announcement(Some(&next), &next);
+        assert_eq!(again.priority, TrayAnnouncementPriority::Quiet);
+        assert_eq!(again.text, "");
+        // Attention resolved: informative, not interrupting.
+        let mut quieter = next.clone();
+        quieter.needs_attention = 0;
+        let resolved = plan_tray_announcement(Some(&next), &quieter);
+        assert_eq!(resolved.priority, TrayAnnouncementPriority::Info);
+        assert_eq!(resolved.attention_delta, -1);
+        assert_eq!(resolved.text, "1 in overflow, 1 hidden");
+    }
+
+    #[test]
+    fn announcement_caps_forged_digest_counts() {
+        let forged = TrayDigest {
+            total: usize::MAX,
+            in_overflow: usize::MAX,
+            hidden: usize::MAX,
+            needs_attention: usize::MAX,
+            ..TrayDigest::default()
+        };
+        let plan = plan_tray_announcement(None, &forged);
+        assert_eq!(plan.needs_attention, MAX_TRAY_ICONS);
+        assert_eq!(plan.in_overflow, MAX_TRAY_ICONS);
+        assert_eq!(plan.hidden, MAX_TRAY_ICONS);
+        assert!(!plan.text.contains(&usize::MAX.to_string()));
+    }
+}

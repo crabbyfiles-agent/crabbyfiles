@@ -23,7 +23,9 @@ and does not imply that every planned asset shipped.
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
 - [x] Release facts drift-checked: README agent catalog count
-      matches source (1295 typed actions), suite catalog 40 rows,
+      stated as unreconciled against source — bus/host/ttev
+      registries assert (1295 typed actions) while the facade
+      catalog pin is 1,318 descriptors — suite catalog 40 rows,
       draft notes describe current distro state honestly;
       `packaging/check-release-facts.py` guards the counts.
 - [x] Draft release notes current and honest
@@ -219,6 +221,13 @@ and does not imply that every planned asset shipped.
       tests and editor `proof19_sort_entries` pass alone
       (load flakes). Registry/schema fix and a green
       recount stay owed.)
+  - [x] Linux offline leg: workspace count measured and
+        recorded (32,631 passed, 20 failed, 12 ignored;
+        not green) — evidence: partial above (2026-12-31,
+        main `0b04cc45b`). Remainder above stays unchecked
+        (a green `cargo test --workspace` run with the
+        count recorded still owed; registry/schema fix
+        chief-owned).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
       (2026-12-31 partial, main `ac99c19f1`: fmt drift fixed
       mechanically, 84 hunks / 33 files, `cargo fmt --all --
@@ -401,6 +410,12 @@ and does not imply that every planned asset shipped.
       x2, `empty_line_after_doc_comments`,
       `too_many_arguments`). Other crates still
       owed.)
+  - [x] Linux offline leg: `cargo fmt --all -- --check`
+        clean after mechanical drift fix — evidence:
+        partial above (2026-12-31, main `ac99c19f1`).
+        Remainder above stays unchecked (clippy zero
+        warnings still owed; per-crate cleanup in
+        progress, counts in the partials above).
 - [x] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
       (2026-12-31, main `ac99c19f1`: 9/9 passed offline —
       archive/preview/config/sidecar parsers plus WAV and
@@ -474,6 +489,14 @@ and does not imply that every planned asset shipped.
       outliers) — pass ≤300 ms headless, details in
       `docs/PERFORMANCE.md`. Real-display settle/scroll
       fps still owed, so this box stays unchecked.)
+  - [x] Linux/Xvfb leg: budgets re-measured headless —
+        binary 11.8 MiB, idle RSS ~28.1 MiB (under the
+        30 MiB target), window 9-14 ms and settle
+        median 151 ms default fresh HOME, 100k scroll
+        120 frames/120 events — evidence: partials
+        above (2026-12-31, mains `5cc9669b1`,
+        `bb79ee5f8`). Remainder above stays unchecked
+        (real-display settle/scroll fps still owed).
 
 ## Linux
 - [x] `cargo build --release` on a clean checkout.
@@ -5266,6 +5289,17 @@ and does not imply that every planned asset shipped.
       unchecked; the icon-cache
       `index.theme` gap named earlier
       also remains.)
+  - [x] Linux/Xvfb real-binary leg: full smoke surface
+        driven on the real binary — navigate, search-box
+        filter, copy/paste, trash, rename, tabs, dual
+        pane, dark mode and nearby-share dialog —
+        evidence: partials above (2026-12-31, mains
+        `51ba81bf8` keyboard smoke, `e81b23239`
+        dark-mode + nearby dialog, `d5b3de9a9`
+        search-box depth). Remainder above stays
+        unchecked (hands-on smoke in a real desktop
+        session and a real LAN nearby transfer still
+        owed).
 - [ ] X11 session verified; Wayland session checked (note limitations).
       (2026-12-31 partial, main `bb79ee5f8`: platform lib tests
       213 passed; release binary presented under Xvfb (X11) and
@@ -5291,6 +5325,16 @@ and does not imply that every planned asset shipped.
       only, as the binary itself reports). A real compositor
       session (Mutter/wlroots) and a real X11 desktop session
       are still owed, so this box stays unchecked.)
+  - [x] Linux leg: X11 presented under Xvfb and Wayland
+        checked at protocol level on the real binary
+        against a minimal mock server (registry/binds,
+        title/app_id, configure ack, wl_shm frame,
+        keyboard-driven second frame) — evidence:
+        partials above (2026-12-31, mains `bb79ee5f8`,
+        `2a13500d9`). Remainder above stays unchecked
+        (real X11 desktop session and real Wayland
+        compositor session still owed; mock server is
+        not a compositor).
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
@@ -5427,6 +5471,16 @@ and does not imply that every planned asset shipped.
       Loopback only; real Windows + Linux LAN transfer
       and folder transfer are still owed, so this box
       stays unchecked.)
+  - [x] Linux/Xvfb real-binary leg: two-process loopback
+        nearby transfer on the real binary — single-file
+        and multi-file payloads byte-identical, PIN
+        entry and accept prompt driven, wrong PIN
+        refused with no payload — evidence: partials
+        above (2026-12-31, mains `dd703daa2`,
+        `f00cf6e36`). Remainder above stays unchecked
+        (real Windows + Linux LAN transfer still owed;
+        folder transfer unimplemented, named in the
+        partial above).
 - [ ] Settings persist across restarts on both OSes.
       (2026-12-31 partial, main `13f9620ed`, workflows
       disabled, offline: settings-filtered crabbyfiles bin
@@ -5453,6 +5507,14 @@ and does not imply that every planned asset shipped.
       restarts. Linux restart persistence is now measured
       on the real binary; Windows restart and a real Mac
       are still owed, so this box stays unchecked.)
+  - [x] Linux/Xvfb real-binary leg: settings persist
+        across real-binary restarts on Linux (dark theme
+        in settings.toml honoured on relaunch and second
+        restart, value preserved unoverwritten) —
+        evidence: partial above (2026-12-31, main
+        `33fb542a2`). Remainder above stays unchecked
+        (Windows restart persistence and a real Mac
+        still owed).
 - [x] License: MIT, `LICENSE` at repo root; include it in installers/zips.
 
 ## Updates & signing

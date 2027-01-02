@@ -1777,3 +1777,352 @@ mod proof28_tests {
         }
     }
 }
+
+/// Additive batch digest, diff, and announcement planners.
+///
+/// These planners only read a [`BatchPlan`]; they never run
+/// anything and never echo plan descriptions, argv values,
+/// refusal reasons, or coalescing reasons. Output is action
+/// tokens and counts only, so a forged batch carrying long or
+/// control-laden text cannot flood or inject into a log or
+/// announcement surface through this module. Every input
+/// slice is truncated to [`batch_digest_planners::MAX_BATCH_ENTRIES`]
+/// entries before it is scanned, and per-action judgement is
+/// a bounded first-match scan over at most four actions, so
+/// hostile input cannot force quadratic work.
+pub mod batch_digest_planners {
+    use super::{BatchPlan, IdleAction};
+
+    /// Most entries scanned from any one batch list.
+    pub const MAX_BATCH_ENTRIES: usize = 256;
+    /// Most argv tokens counted for any one plan.
+    pub const MAX_COUNTED_ARGV_TOKENS: usize = 64;
+    /// Most announcement lines ever planned.
+    pub const MAX_ANNOUNCEMENT_LINES: usize = 32;
+
+    const ACTIONS: [IdleAction; 4] = [
+        IdleAction::DisplayOff,
+        IdleAction::Lock,
+        IdleAction::SleepRequest,
+        IdleAction::HibernateRequest,
+    ];
+
+    fn action_token(action: IdleAction) -> &'static str {
+        match action {
+            IdleAction::DisplayOff => "display-off",
+            IdleAction::Lock => "lock",
+            IdleAction::SleepRequest => "sleep",
+            IdleAction::HibernateRequest => "hibernate",
+        }
+    }
+
+    fn capped_len<T>(items: &[T]) -> usize {
+        items.len().min(MAX_BATCH_ENTRIES)
+    }
+
+    /// Counts-only digest of one batch. `truncated` records
+    /// that some list exceeded the scan cap, so the counts
+    /// are a bounded prefix rather than the whole forged
+    /// input. `suspend_without_lock` flags the shape a
+    /// reviewer most wants to see: a suspend is planned
+    /// while no lock plan accompanies it (legitimate when
+    /// locking was never requested, alarming when a lock
+    /// refusal is also recorded).
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct BatchDigest {
+        pub planned: usize,
+        pub refusals: usize,
+        pub coalesced: usize,
+        pub argv_tokens: usize,
+        pub has_lock_plan: bool,
+        pub has_suspend_plan: bool,
+        pub lock_refused: bool,
+        pub suspend_without_lock: bool,
+        pub truncated: bool,
+    }
+
+    impl BatchDigest {
+        /// One counts-only line; no batch text is echoed.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "idle-batch planned={} refusals={} coalesced={} argv-tokens={} \
+                 lock-plan={} suspend-plan={} lock-refused={} \
+                 suspend-without-lock={} truncated={}",
+                self.planned,
+                self.refusals,
+                self.coalesced,
+                self.argv_tokens,
+                u8::from(self.has_lock_plan),
+                u8::from(self.has_suspend_plan),
+                u8::from(self.lock_refused),
+                u8::from(self.suspend_without_lock),
+                u8::from(self.truncated),
+            )
+        }
+    }
+
+    /// Digest a batch under the scan caps above.
+    pub fn digest_batch(batch: &BatchPlan) -> BatchDigest {
+        let plans = &batch.plans[..capped_len(&batch.plans)];
+        let refusals = &batch.refusals[..capped_len(&batch.refusals)];
+        let coalesced = &batch.coalesced[..capped_len(&batch.coalesced)];
+        let mut digest = BatchDigest {
+            planned: plans.len(),
+            refusals: refusals.len(),
+            coalesced: coalesced.len(),
+            truncated: batch.plans.len() > MAX_BATCH_ENTRIES
+                || batch.refusals.len() > MAX_BATCH_ENTRIES
+                || batch.coalesced.len() > MAX_BATCH_ENTRIES,
+            ..BatchDigest::default()
+        };
+        for plan in plans {
+            digest.argv_tokens = digest
+                .argv_tokens
+                .saturating_add(plan.argv.len().min(MAX_COUNTED_ARGV_TOKENS));
+            digest.has_lock_plan |= plan.action == IdleAction::Lock;
+            digest.has_suspend_plan |= matches!(
+                plan.action,
+                IdleAction::SleepRequest | IdleAction::HibernateRequest
+            );
+        }
+        digest.lock_refused = refusals
+            .iter()
+            .any(|(action, _)| *action == IdleAction::Lock);
+        digest.suspend_without_lock = digest.has_suspend_plan && !digest.has_lock_plan;
+        digest
+    }
+
+    /// Where one action stands in a batch. When a forged
+    /// batch lists an action in several lists, the first
+    /// judgement wins in plan, refusal, coalesced order:
+    /// a plan is what would run, so it outranks notes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ActionPresence {
+        Absent,
+        Planned,
+        Refused,
+        Coalesced,
+    }
+
+    impl ActionPresence {
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                ActionPresence::Absent => "absent",
+                ActionPresence::Planned => "planned",
+                ActionPresence::Refused => "refused",
+                ActionPresence::Coalesced => "coalesced",
+            }
+        }
+    }
+
+    fn presence(batch: &BatchPlan, action: IdleAction) -> ActionPresence {
+        if batch.plans[..capped_len(&batch.plans)]
+            .iter()
+            .any(|plan| plan.action == action)
+        {
+            ActionPresence::Planned
+        } else if batch.refusals[..capped_len(&batch.refusals)]
+            .iter()
+            .any(|(listed, _)| *listed == action)
+        {
+            ActionPresence::Refused
+        } else if batch.coalesced[..capped_len(&batch.coalesced)]
+            .iter()
+            .any(|(listed, _)| *listed == action)
+        {
+            ActionPresence::Coalesced
+        } else {
+            ActionPresence::Absent
+        }
+    }
+
+    /// One action whose presence changed between batches.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ActionChange {
+        pub action: IdleAction,
+        pub from: ActionPresence,
+        pub to: ActionPresence,
+    }
+
+    /// Per-action diff of two batches, in declaration
+    /// order, plus bounded count deltas. At most four
+    /// changes exist by construction.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct BatchDiff {
+        pub changes: Vec<ActionChange>,
+        pub planned_delta: i64,
+        pub refusals_delta: i64,
+        pub coalesced_delta: i64,
+    }
+
+    impl BatchDiff {
+        pub fn is_empty(&self) -> bool {
+            self.changes.is_empty()
+                && self.planned_delta == 0
+                && self.refusals_delta == 0
+                && self.coalesced_delta == 0
+        }
+    }
+
+    fn count_delta(before: usize, after: usize) -> i64 {
+        // Both counts are capped at 256 before this runs,
+        // so the casts cannot lose information; saturating
+        // subtraction keeps the helper total regardless.
+        (after.min(MAX_BATCH_ENTRIES) as i64).saturating_sub(before.min(MAX_BATCH_ENTRIES) as i64)
+    }
+
+    /// Diff two batches action by action.
+    pub fn diff_batches(before: &BatchPlan, after: &BatchPlan) -> BatchDiff {
+        let mut diff = BatchDiff {
+            planned_delta: count_delta(before.plans.len(), after.plans.len()),
+            refusals_delta: count_delta(before.refusals.len(), after.refusals.len()),
+            coalesced_delta: count_delta(before.coalesced.len(), after.coalesced.len()),
+            ..BatchDiff::default()
+        };
+        for action in ACTIONS {
+            let (from, to) = (presence(before, action), presence(after, action));
+            if from != to {
+                diff.changes.push(ActionChange { action, from, to });
+            }
+        }
+        diff
+    }
+
+    /// A bounded announcement plan: token/count lines a
+    /// surface may speak or log verbatim, plus how many
+    /// candidate lines the caller's cap omitted.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct BatchAnnouncement {
+        pub lines: Vec<String>,
+        pub omitted: usize,
+    }
+
+    /// Plan announcement lines for a batch: one line per
+    /// distinct planned action in declaration order, then
+    /// one refusal/coalesced counts line when either is
+    /// non-zero, then a truncation note when the scan cap
+    /// cut the input. `max_lines` is clamped to
+    /// [`MAX_ANNOUNCEMENT_LINES`]; omitted lines are counted,
+    /// never silently dropped.
+    pub fn plan_batch_announcement(batch: &BatchPlan, max_lines: usize) -> BatchAnnouncement {
+        let digest = digest_batch(batch);
+        let mut candidates: Vec<String> = Vec::new();
+        for action in ACTIONS {
+            if presence(batch, action) == ActionPresence::Planned {
+                candidates.push(format!("idle action planned: {}", action_token(action)));
+            }
+        }
+        if digest.refusals > 0 || digest.coalesced > 0 {
+            candidates.push(format!(
+                "idle batch notes: refusals={} coalesced={}",
+                digest.refusals, digest.coalesced
+            ));
+        }
+        if digest.lock_refused && digest.has_suspend_plan {
+            candidates.push("idle batch warning: suspend planned despite lock refusal".into());
+        }
+        if digest.truncated {
+            candidates.push("idle batch truncated at scan cap".into());
+        }
+        let cap = max_lines.min(MAX_ANNOUNCEMENT_LINES);
+        let omitted = candidates.len().saturating_sub(cap);
+        candidates.truncate(cap);
+        BatchAnnouncement {
+            lines: candidates,
+            omitted,
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch_digest_planner_tests {
+    use super::batch_digest_planners::*;
+    use super::*;
+
+    fn forged_plan(action: IdleAction, argv_len: usize) -> ActuatorPlan {
+        ActuatorPlan {
+            action,
+            argv: vec!["x".to_string(); argv_len],
+            description: "d".repeat(10_000),
+        }
+    }
+
+    #[test]
+    fn shell_scope_idle_digest_and_announcement_are_counts_only() {
+        let batch = BatchPlan {
+            plans: vec![
+                forged_plan(IdleAction::Lock, 3),
+                forged_plan(IdleAction::SleepRequest, 2),
+            ],
+            refusals: vec![(IdleAction::DisplayOff, "no\n\u{1b}display".into())],
+            coalesced: Vec::new(),
+        };
+        let digest = digest_batch(&batch);
+        assert_eq!(digest.planned, 2);
+        assert_eq!(digest.argv_tokens, 5);
+        assert!(digest.has_lock_plan && digest.has_suspend_plan);
+        assert!(!digest.suspend_without_lock && !digest.truncated);
+        let line = digest.summary_line();
+        assert!(line.len() < 200 && !line.contains('\u{1b}'), "{line}");
+        let announcement = plan_batch_announcement(&batch, 2);
+        assert_eq!(announcement.lines.len(), 2);
+        assert_eq!(announcement.omitted, 1);
+        assert!(announcement.lines[0].contains("lock"));
+        assert!(announcement.lines[1].contains("sleep"));
+    }
+
+    #[test]
+    fn shell_scope_idle_diff_tracks_presence_changes() {
+        let before = plan_batch(
+            &[IdleAction::Lock],
+            SessionKind::X11,
+            &ActuatorOptions::default(),
+        );
+        let after = BatchPlan {
+            plans: vec![forged_plan(IdleAction::SleepRequest, 2)],
+            refusals: vec![(IdleAction::Lock, "refused".into())],
+            coalesced: Vec::new(),
+        };
+        let diff = diff_batches(&before, &after);
+        assert_eq!(diff.changes.len(), 2);
+        assert_eq!(diff.changes[0].action, IdleAction::Lock);
+        assert_eq!(diff.changes[0].from, ActionPresence::Planned);
+        assert_eq!(diff.changes[0].to, ActionPresence::Refused);
+        assert_eq!(diff.changes[1].to, ActionPresence::Planned);
+        assert_eq!(diff.refusals_delta, 1);
+        assert!(diff_batches(&before, &before).is_empty());
+        let warning = plan_batch_announcement(&after, usize::MAX);
+        assert!(warning.lines.iter().any(|line| line.contains("warning")));
+    }
+
+    #[test]
+    fn shell_scope_idle_flood_input_is_capped_before_scanning() {
+        let batch = BatchPlan {
+            plans: (0..100_000)
+                .map(|_| ActuatorPlan {
+                    action: IdleAction::SleepRequest,
+                    argv: vec!["x".into(); 100],
+                    description: String::new(),
+                })
+                .collect(),
+            refusals: (0..100_000)
+                .map(|_| (IdleAction::Lock, "r".to_string()))
+                .collect(),
+            coalesced: Vec::new(),
+        };
+        let digest = digest_batch(&batch);
+        assert_eq!(digest.planned, MAX_BATCH_ENTRIES);
+        assert_eq!(digest.refusals, MAX_BATCH_ENTRIES);
+        assert_eq!(
+            digest.argv_tokens,
+            MAX_BATCH_ENTRIES * MAX_COUNTED_ARGV_TOKENS
+        );
+        assert!(digest.truncated && digest.lock_refused);
+        let announcement = plan_batch_announcement(&batch, usize::MAX);
+        assert!(announcement.lines.len() <= MAX_ANNOUNCEMENT_LINES);
+        assert!(announcement
+            .lines
+            .iter()
+            .all(|line| line.len() < 120 && !line.contains('\u{1b}')));
+    }
+}

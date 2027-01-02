@@ -787,6 +787,357 @@ fn x11_capture(
     Err("X11 screenshot is Linux only".into())
 }
 
+// ------------------------------------------------------------------
+// Capture planning, error classification, session digest
+// ------------------------------------------------------------------
+
+/// Longest forced-backend string the planner will even look
+pub const MAX_FORCED_BACKEND_CHARS: usize = 32;
+
+/// Most outcomes one session digest scans. A longer history
+pub const MAX_DIGEST_OUTCOMES: usize = 64;
+
+/// Pixel total a digest reports, saturated: forged
+const MAX_DIGEST_PIXELS: u64 = 1_000_000_000_000;
+
+/// One step of a planned capture, in execution order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStep {
+    SelectBackend,
+    RequestConsent,
+    GrabPixels,
+    ValidatePortalImage,
+    EncodePng,
+    SaveUnique,
+}
+
+/// Why a capture plan refuses before touching a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRefusal {
+    ForgedBackendOverride,
+    UnknownBackendOverride,
+    NoDisplay,
+}
+
+/// A capture decided ahead of execution: which backend, the
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturePlan {
+    pub mode: CaptureMode,
+    pub backend: Option<Backend>,
+    pub steps: Vec<CaptureStep>,
+    pub refusal: Option<CaptureRefusal>,
+}
+
+impl CapturePlan {
+    pub fn is_runnable(&self) -> bool {
+        self.backend.is_some() && self.refusal.is_none()
+    }
+
+    pub fn needs_consent(&self) -> bool {
+        self.steps.contains(&CaptureStep::RequestConsent)
+    }
+}
+
+/// Plan a capture from the same inputs `select_backend`
+pub fn plan_capture(
+    mode: CaptureMode,
+    forced: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+) -> CapturePlan {
+    let refused = |refusal| CapturePlan {
+        mode,
+        backend: None,
+        steps: vec![CaptureStep::SelectBackend],
+        refusal: Some(refusal),
+    };
+    if let Some(forced) = forced {
+        // Bounded scan: stop counting just past the cap so a
+        // megabyte-long override costs O(cap), not O(input).
+        if forced.chars().take(MAX_FORCED_BACKEND_CHARS + 1).count() > MAX_FORCED_BACKEND_CHARS
+            || forced
+                .chars()
+                .take(MAX_FORCED_BACKEND_CHARS)
+                .any(|c| c.is_control())
+        {
+            return refused(CaptureRefusal::ForgedBackendOverride);
+        }
+    }
+    match select_backend(forced, wayland_display, display) {
+        Ok(backend) => {
+            let steps = match backend {
+                Backend::Portal => vec![
+                    CaptureStep::SelectBackend,
+                    CaptureStep::RequestConsent,
+                    CaptureStep::GrabPixels,
+                    CaptureStep::ValidatePortalImage,
+                    CaptureStep::SaveUnique,
+                ],
+                Backend::X11 => vec![
+                    CaptureStep::SelectBackend,
+                    CaptureStep::GrabPixels,
+                    CaptureStep::EncodePng,
+                    CaptureStep::SaveUnique,
+                ],
+            };
+            CapturePlan {
+                mode,
+                backend: Some(backend),
+                steps,
+                refusal: None,
+            }
+        }
+        Err(_) => {
+            // Classify by shape, not by parsing our own error
+            // text back: a non-empty override that is not a
+            // known backend is the unknown-override case.
+            let known = matches!(
+                forced.map(str::trim),
+                None | Some("") | Some("auto") | Some("portal") | Some("x11")
+            );
+            refused(if known {
+                CaptureRefusal::NoDisplay
+            } else {
+                CaptureRefusal::UnknownBackendOverride
+            })
+        }
+    }
+}
+
+/// Coarse class of a capture failure, for retry/announce
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureErrorClass {
+    Cancelled,
+    NoDisplay,
+    PortalFailed,
+    ValidationRefused,
+    Unknown,
+}
+
+/// Bounded prefix scanned for classification markers.
+const MAX_ERROR_SCAN_CHARS: usize = 512;
+
+pub fn classify_capture_error(error: &str) -> CaptureErrorClass {
+    // Lowercase only the bounded prefix; markers are ASCII.
+    let prefix: String = error
+        .chars()
+        .take(MAX_ERROR_SCAN_CHARS)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let has = |marker: &str| prefix.contains(marker);
+    if has("cancel") {
+        CaptureErrorClass::Cancelled
+    } else if has("cannot capture") || has("no wayland_display") {
+        CaptureErrorClass::NoDisplay
+    } else if has("symlink")
+        || has("non-image")
+        || has("does not match")
+        || has("implausible size")
+        || has("not a regular file")
+    {
+        CaptureErrorClass::ValidationRefused
+    } else if has("portal") {
+        CaptureErrorClass::PortalFailed
+    } else {
+        CaptureErrorClass::Unknown
+    }
+}
+
+/// What to do after a capture failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRetryAction {
+    RetrySameBackend,
+    FallbackToFramebuffer,
+    Stop,
+}
+
+/// Retry judgement from error class and attempts already
+pub fn capture_retry_plan(class: CaptureErrorClass, attempts: u32) -> CaptureRetryAction {
+    match class {
+        CaptureErrorClass::Cancelled | CaptureErrorClass::ValidationRefused => {
+            CaptureRetryAction::Stop
+        }
+        CaptureErrorClass::NoDisplay => CaptureRetryAction::FallbackToFramebuffer,
+        CaptureErrorClass::PortalFailed | CaptureErrorClass::Unknown => {
+            if attempts.min(8) < 2 {
+                CaptureRetryAction::RetrySameBackend
+            } else {
+                CaptureRetryAction::FallbackToFramebuffer
+            }
+        }
+    }
+}
+
+/// Text-free digest of a run of captures: counts by backend
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSessionDigest {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub portal: usize,
+    pub x11: usize,
+    pub png: usize,
+    pub jpeg: usize,
+    pub webp: usize,
+    pub other_extension: usize,
+    pub no_extension: usize,
+    pub zero_dimension: usize,
+    pub total_pixels: u64,
+    pub largest_pixels: u64,
+}
+
+pub fn capture_session_digest(outcomes: &[CaptureOutcome]) -> CaptureSessionDigest {
+    let mut digest = CaptureSessionDigest {
+        truncated: outcomes.len() > MAX_DIGEST_OUTCOMES,
+        ..Default::default()
+    };
+    for outcome in outcomes.iter().take(MAX_DIGEST_OUTCOMES) {
+        digest.scanned += 1;
+        match outcome.backend {
+            Backend::Portal => digest.portal += 1,
+            Backend::X11 => digest.x11 += 1,
+        }
+        // Extension class only, lowercased from a bounded
+        // slice of the extension; the path itself is dropped.
+        match outcome.path.extension().and_then(|e| e.to_str()) {
+            None => digest.no_extension += 1,
+            Some(ext) => {
+                let ext: String = ext
+                    .chars()
+                    .take(8)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                match ext.as_str() {
+                    "png" => digest.png += 1,
+                    "jpg" | "jpeg" => digest.jpeg += 1,
+                    "webp" => digest.webp += 1,
+                    _ => digest.other_extension += 1,
+                }
+            }
+        }
+        if outcome.width == 0 || outcome.height == 0 {
+            digest.zero_dimension += 1;
+        }
+        let pixels = u64::from(outcome.width)
+            .saturating_mul(u64::from(outcome.height))
+            .min(MAX_DIGEST_PIXELS);
+        digest.total_pixels = digest
+            .total_pixels
+            .saturating_add(pixels)
+            .min(MAX_DIGEST_PIXELS);
+        digest.largest_pixels = digest.largest_pixels.max(pixels);
+    }
+    digest
+}
+
+#[cfg(test)]
+mod shell_scope_capture_tests {
+    use super::*;
+
+    #[test]
+    fn shell_scope_plan_portal_and_x11_steps() {
+        let portal = plan_capture(CaptureMode::ActiveWindow, None, Some("wayland-1"), None);
+        assert!(portal.is_runnable());
+        assert_eq!(portal.backend, Some(Backend::Portal));
+        assert!(portal.needs_consent());
+        assert!(portal.steps.contains(&CaptureStep::ValidatePortalImage));
+        let x11 = plan_capture(
+            CaptureMode::FullScreen,
+            Some("x11"),
+            Some("wayland-1"),
+            None,
+        );
+        assert_eq!(x11.backend, Some(Backend::X11));
+        assert!(!x11.needs_consent());
+        assert!(x11.steps.contains(&CaptureStep::EncodePng));
+    }
+
+    #[test]
+    fn shell_scope_plan_refuses_forged_override_without_echo() {
+        let forged = "x".repeat(100_000);
+        let plan = plan_capture(CaptureMode::FullScreen, Some(&forged), None, Some(":0"));
+        assert_eq!(plan.refusal, Some(CaptureRefusal::ForgedBackendOverride));
+        assert!(!plan.is_runnable());
+        let control = plan_capture(
+            CaptureMode::FullScreen,
+            Some("portal\nrm"),
+            None,
+            Some(":0"),
+        );
+        assert_eq!(control.refusal, Some(CaptureRefusal::ForgedBackendOverride));
+        let unknown = plan_capture(CaptureMode::FullScreen, Some("kwin"), None, Some(":0"));
+        assert_eq!(
+            unknown.refusal,
+            Some(CaptureRefusal::UnknownBackendOverride)
+        );
+        let none = plan_capture(CaptureMode::FullScreen, None, None, None);
+        assert_eq!(none.refusal, Some(CaptureRefusal::NoDisplay));
+    }
+
+    #[test]
+    fn shell_scope_error_class_and_retry_never_reprompt_cancel() {
+        assert_eq!(
+            classify_capture_error("screenshot cancelled in the portal picker"),
+            CaptureErrorClass::Cancelled
+        );
+        assert_eq!(
+            capture_retry_plan(CaptureErrorClass::Cancelled, 0),
+            CaptureRetryAction::Stop
+        );
+        assert_eq!(
+            classify_capture_error("portal path is a symlink; refusing"),
+            CaptureErrorClass::ValidationRefused
+        );
+        assert_eq!(
+            capture_retry_plan(CaptureErrorClass::PortalFailed, 1),
+            CaptureRetryAction::RetrySameBackend
+        );
+        assert_eq!(
+            capture_retry_plan(CaptureErrorClass::PortalFailed, u32::MAX),
+            CaptureRetryAction::FallbackToFramebuffer
+        );
+        // Markers past the bounded prefix are not scanned.
+        let buried = format!("{}cancelled", "a".repeat(10_000));
+        assert_eq!(classify_capture_error(&buried), CaptureErrorClass::Unknown);
+    }
+
+    #[test]
+    fn shell_scope_session_digest_counts_without_paths() {
+        let outcomes = vec![
+            CaptureOutcome {
+                path: PathBuf::from("/home/someone/Pictures/secret-name.png"),
+                backend: Backend::Portal,
+                width: 100,
+                height: 50,
+            },
+            CaptureOutcome {
+                path: PathBuf::from("/tmp/shot.JPG"),
+                backend: Backend::X11,
+                width: 0,
+                height: 50,
+            },
+            CaptureOutcome {
+                path: PathBuf::from("/tmp/shot"),
+                backend: Backend::X11,
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+        ];
+        let digest = capture_session_digest(&outcomes);
+        assert_eq!(digest.scanned, 3);
+        assert_eq!(digest.portal, 1);
+        assert_eq!(digest.png, 1);
+        assert_eq!(digest.jpeg, 1);
+        assert_eq!(digest.no_extension, 1);
+        assert_eq!(digest.zero_dimension, 1);
+        assert!(digest.total_pixels <= MAX_DIGEST_PIXELS);
+        assert_eq!(digest.other_extension, 0);
+        let many: Vec<CaptureOutcome> = (0..200).map(|_| outcomes[0].clone()).collect();
+        let capped = capture_session_digest(&many);
+        assert_eq!(capped.scanned, MAX_DIGEST_OUTCOMES);
+        assert!(capped.truncated);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,5 +1725,408 @@ mod lane3_1511_tests {
             crop_pixels(&[0xff00_0000], u32::MAX, u32::MAX, 0, 0, u32::MAX, u32::MAX),
             (Vec::new(), 0, 0)
         );
+    }
+}
+
+// ------------------------------------------------------------------
+// Capture geometry and retention planning
+// ------------------------------------------------------------------
+
+/// Largest dimension a geometry plan will bless on either
+/// axis. Real displays sit far below this; anything past it
+/// is a forged or corrupt header, refused before any pixel
+/// buffer is sized from it.
+pub const MAX_CAPTURE_DIMENSION: u32 = 32_768;
+
+/// Pixel budget for one planned capture (256 megapixels).
+/// Bounds the ARGB buffer a plan can imply to about 1 GiB
+/// worst case, and in practice keeps a forged geometry from
+/// being materialized at all.
+pub const MAX_CAPTURE_PIXELS: u64 = 256 * 1024 * 1024;
+
+/// Most retention entries one plan scans. A screenshot
+/// directory past this is pruned in passes; counts for the
+/// unscanned tail are reported as truncated, never guessed.
+pub const MAX_RETENTION_ENTRIES: usize = 512;
+
+/// Why a geometry plan refuses, decided before allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureGeometryRefusal {
+    /// A zero width or height captures nothing.
+    ZeroDimension,
+    /// An axis past [`MAX_CAPTURE_DIMENSION`].
+    DimensionTooLarge,
+    /// The pixel total past [`MAX_CAPTURE_PIXELS`], or a
+    /// caller-supplied target box that is empty.
+    PixelBudgetExceeded,
+    /// The caller-supplied target box has a zero axis.
+    EmptyTargetBox,
+}
+
+/// A capture fitted into a caller's target box (thumbnail,
+/// share-sheet preview, size-capped upload) without ever
+/// upscaling: the source size, the fitted size, and the
+/// exact integer scale as a reduced `scale_num/scale_den`
+/// pair so a resampler need not re-derive it from floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureGeometryPlan {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub fitted_width: u32,
+    pub fitted_height: u32,
+    pub scale_num: u32,
+    pub scale_den: u32,
+    pub source_pixels: u64,
+    pub fitted_pixels: u64,
+    pub refusal: Option<CaptureGeometryRefusal>,
+}
+
+impl CaptureGeometryPlan {
+    pub fn is_runnable(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    /// True when the source already fits the box untouched.
+    pub fn is_identity(&self) -> bool {
+        self.refusal.is_none()
+            && self.fitted_width == self.source_width
+            && self.fitted_height == self.source_height
+    }
+
+    /// One-line, path-free summary for a log or toast.
+    pub fn summary(&self) -> String {
+        match self.refusal {
+            Some(_) => format!(
+                "capture {}x{} refused",
+                self.source_width, self.source_height
+            ),
+            None if self.is_identity() => format!(
+                "capture {}x{} fits as-is",
+                self.source_width, self.source_height
+            ),
+            None => format!(
+                "capture {}x{} fits to {}x{}",
+                self.source_width, self.source_height, self.fitted_width, self.fitted_height
+            ),
+        }
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Fit `width`x`height` into `max_width`x`max_height`,
+/// preserving aspect ratio, never upscaling, never
+/// returning a zero axis for a runnable plan.
+///
+/// Fail-closed and allocation-free: forged dimensions are
+/// refused by cap checks before any multiplication that
+/// could overflow (pixel totals use saturating `u64`
+/// arithmetic and are then budget-checked). The limiting
+/// axis is chosen by cross-multiplication in `u64`, so no
+/// float rounding can push a fitted axis one pixel past
+/// the box; the non-limiting axis rounds down and is
+/// clamped to at least one pixel.
+pub fn plan_capture_geometry(
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+) -> CaptureGeometryPlan {
+    let refused = |refusal| CaptureGeometryPlan {
+        source_width: width,
+        source_height: height,
+        fitted_width: 0,
+        fitted_height: 0,
+        scale_num: 0,
+        scale_den: 1,
+        source_pixels: u64::from(width)
+            .saturating_mul(u64::from(height))
+            .min(MAX_CAPTURE_PIXELS.saturating_add(1)),
+        fitted_pixels: 0,
+        refusal: Some(refusal),
+    };
+    if width == 0 || height == 0 {
+        return refused(CaptureGeometryRefusal::ZeroDimension);
+    }
+    if max_width == 0 || max_height == 0 {
+        return refused(CaptureGeometryRefusal::EmptyTargetBox);
+    }
+    if width > MAX_CAPTURE_DIMENSION || height > MAX_CAPTURE_DIMENSION {
+        return refused(CaptureGeometryRefusal::DimensionTooLarge);
+    }
+    let source_pixels = u64::from(width).saturating_mul(u64::from(height));
+    if source_pixels > MAX_CAPTURE_PIXELS {
+        return refused(CaptureGeometryRefusal::PixelBudgetExceeded);
+    }
+    // The box itself is caller input too: an absurd box
+    // simply never limits, it does not widen the budget.
+    let box_w = max_width.min(MAX_CAPTURE_DIMENSION);
+    let box_h = max_height.min(MAX_CAPTURE_DIMENSION);
+    if width <= box_w && height <= box_h {
+        return CaptureGeometryPlan {
+            source_width: width,
+            source_height: height,
+            fitted_width: width,
+            fitted_height: height,
+            scale_num: 1,
+            scale_den: 1,
+            source_pixels,
+            fitted_pixels: source_pixels,
+            refusal: None,
+        };
+    }
+    // Width-limited iff box_w/width <= box_h/height, compared
+    // exactly as box_w*height <= box_h*width in u64.
+    let width_limited = u64::from(box_w) * u64::from(height) <= u64::from(box_h) * u64::from(width);
+    let (fitted_width, fitted_height, scale_num, scale_den) = if width_limited {
+        let fitted_height =
+            ((u64::from(height) * u64::from(box_w)) / u64::from(width)).max(1) as u32;
+        let g = gcd_u32(box_w, width);
+        (box_w, fitted_height.min(box_h), box_w / g, width / g)
+    } else {
+        let fitted_width =
+            ((u64::from(width) * u64::from(box_h)) / u64::from(height)).max(1) as u32;
+        let g = gcd_u32(box_h, height);
+        (fitted_width.min(box_w), box_h, box_h / g, height / g)
+    };
+    CaptureGeometryPlan {
+        source_width: width,
+        source_height: height,
+        fitted_width,
+        fitted_height,
+        scale_num,
+        scale_den,
+        source_pixels,
+        fitted_pixels: u64::from(fitted_width).saturating_mul(u64::from(fitted_height)),
+        refusal: None,
+    }
+}
+
+/// One stored capture as retention sees it: age and size
+/// only. Paths are deliberately not carried — the caller
+/// maps plan indices back to its own listing, so a plan can
+/// be logged without naming the user's files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureRetentionEntry {
+    pub age_secs: u64,
+    pub bytes: u64,
+    /// Pinned captures are never pruned by age or quota.
+    pub pinned: bool,
+}
+
+/// Retention decision over a capture listing, oldest first.
+/// `prune_indices` are positions in the caller's slice,
+/// capped at [`MAX_RETENTION_ENTRIES`]; every count is
+/// exact for the scanned prefix and `truncated` says the
+/// tail was not judged this pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureRetentionPlan {
+    pub scanned: usize,
+    pub truncated: bool,
+    pub keep: usize,
+    pub prune_expired: usize,
+    pub prune_over_quota: usize,
+    pub pinned_kept: usize,
+    pub kept_bytes: u64,
+    pub pruned_bytes: u64,
+    pub prune_indices: Vec<usize>,
+}
+
+impl CaptureRetentionPlan {
+    pub fn prune_total(&self) -> usize {
+        self.prune_expired.saturating_add(self.prune_over_quota)
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "keep {} captures ({} bytes), prune {} ({} bytes){}",
+            self.keep,
+            self.kept_bytes,
+            self.prune_total(),
+            self.pruned_bytes,
+            if self.truncated {
+                ", more unscanned"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// Plan retention for `entries` (oldest first) under three
+/// independent bounds, any of which may be disabled with
+/// zero: `max_age_secs` expires unpinned captures older
+/// than it, `max_count` caps how many unpinned captures
+/// survive, and `max_bytes` caps surviving unpinned bytes.
+/// Expiry is judged first, then quota prunes oldest-first
+/// until both caps hold. Pinned entries always survive and
+/// count against neither quota. All byte totals saturate,
+/// so forged sizes cannot wrap a total back under a cap.
+pub fn plan_capture_retention(
+    entries: &[CaptureRetentionEntry],
+    max_age_secs: u64,
+    max_count: usize,
+    max_bytes: u64,
+) -> CaptureRetentionPlan {
+    let scanned = entries.len().min(MAX_RETENTION_ENTRIES);
+    let mut plan = CaptureRetentionPlan {
+        scanned,
+        truncated: entries.len() > MAX_RETENTION_ENTRIES,
+        ..CaptureRetentionPlan::default()
+    };
+    // Pass 1: expiry. Survivors keep their indices so quota
+    // pruning stays oldest-first without a second sort.
+    let mut survivors: Vec<usize> = Vec::new();
+    for (index, entry) in entries.iter().take(scanned).enumerate() {
+        if entry.pinned {
+            plan.pinned_kept += 1;
+            plan.keep += 1;
+            plan.kept_bytes = plan.kept_bytes.saturating_add(entry.bytes);
+        } else if max_age_secs > 0 && entry.age_secs > max_age_secs {
+            plan.prune_expired += 1;
+            plan.pruned_bytes = plan.pruned_bytes.saturating_add(entry.bytes);
+            plan.prune_indices.push(index);
+        } else {
+            survivors.push(index);
+        }
+    }
+    // Pass 2: quota. Decide how many of the oldest
+    // survivors must go so count and bytes both fit; walk
+    // from the oldest, dropping while either cap is blown.
+    // The survivor byte total is computed once, then
+    // decremented — no rescans, so the pass stays linear
+    // even on a flood of tiny entries.
+    let mut survivor_bytes: u64 = survivors
+        .iter()
+        .fold(0u64, |acc, &i| acc.saturating_add(entries[i].bytes));
+    let mut drop = 0usize;
+    while drop < survivors.len()
+        && ((max_count > 0 && survivors.len() - drop > max_count)
+            || (max_bytes > 0 && survivor_bytes > max_bytes))
+    {
+        survivor_bytes = survivor_bytes.saturating_sub(entries[survivors[drop]].bytes);
+        drop += 1;
+    }
+    for &index in &survivors[..drop] {
+        plan.prune_over_quota += 1;
+        plan.pruned_bytes = plan.pruned_bytes.saturating_add(entries[index].bytes);
+        plan.prune_indices.push(index);
+    }
+    plan.keep += survivors.len() - drop;
+    plan.kept_bytes = plan.kept_bytes.saturating_add(survivor_bytes);
+    plan.prune_indices.sort_unstable();
+    plan
+}
+
+#[cfg(test)]
+mod capture_geometry_retention_tests {
+    use super::*;
+
+    #[test]
+    fn geometry_identity_and_downscale() {
+        let plan = plan_capture_geometry(1920, 1080, 1920, 1080);
+        assert!(plan.is_runnable() && plan.is_identity());
+        assert_eq!((plan.scale_num, plan.scale_den), (1, 1));
+        // Never upscale into a bigger box.
+        assert!(plan_capture_geometry(800, 600, 4000, 4000).is_identity());
+        // Width-limited 16:9 into a square box.
+        let plan = plan_capture_geometry(1920, 1080, 960, 960);
+        assert_eq!((plan.fitted_width, plan.fitted_height), (960, 540));
+        assert_eq!((plan.scale_num, plan.scale_den), (1, 2));
+        assert_eq!(plan.fitted_pixels, 960 * 540);
+        // Height-limited portrait into a square box.
+        let plan = plan_capture_geometry(1080, 1920, 960, 960);
+        assert_eq!((plan.fitted_width, plan.fitted_height), (540, 960));
+        // Extreme aspect still yields a non-zero short axis
+        // inside the box.
+        let plan = plan_capture_geometry(10_000, 10, 100, 100);
+        assert_eq!(plan.fitted_width, 100);
+        assert_eq!(plan.fitted_height, 1);
+        assert!(plan.summary().contains("10000x10"));
+    }
+
+    #[test]
+    fn geometry_refuses_forged_dimensions() {
+        assert_eq!(
+            plan_capture_geometry(0, 1080, 100, 100).refusal,
+            Some(CaptureGeometryRefusal::ZeroDimension)
+        );
+        assert_eq!(
+            plan_capture_geometry(1920, 1080, 0, 100).refusal,
+            Some(CaptureGeometryRefusal::EmptyTargetBox)
+        );
+        assert_eq!(
+            plan_capture_geometry(u32::MAX, u32::MAX, 100, 100).refusal,
+            Some(CaptureGeometryRefusal::DimensionTooLarge)
+        );
+        // Each axis legal, product over the pixel budget.
+        assert_eq!(
+            plan_capture_geometry(20_000, 20_000, 100, 100).refusal,
+            Some(CaptureGeometryRefusal::PixelBudgetExceeded)
+        );
+        let refused = plan_capture_geometry(u32::MAX, 2, 100, 100);
+        assert!(!refused.is_runnable());
+        assert_eq!(refused.fitted_pixels, 0);
+        assert!(refused.source_pixels <= MAX_CAPTURE_PIXELS + 1);
+    }
+
+    fn entry(age_secs: u64, bytes: u64, pinned: bool) -> CaptureRetentionEntry {
+        CaptureRetentionEntry {
+            age_secs,
+            bytes,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn retention_expires_then_prunes_oldest() {
+        let entries = [
+            entry(10_000, 100, false), // expired
+            entry(10_000, 100, true),  // pinned: survives expiry
+            entry(10, 100, false),
+            entry(5, 100, false),
+            entry(1, 100, false),
+        ];
+        // Count cap 2 over the three unexpired unpinned.
+        let plan = plan_capture_retention(&entries, 1_000, 2, 0);
+        assert_eq!(plan.prune_expired, 1);
+        assert_eq!(plan.prune_over_quota, 1);
+        assert_eq!(plan.prune_indices, vec![0, 2]);
+        assert_eq!(plan.keep, 3);
+        assert_eq!(plan.pinned_kept, 1);
+        assert_eq!(plan.kept_bytes, 300);
+        assert_eq!(plan.pruned_bytes, 200);
+        assert!(!plan.truncated);
+        // Byte cap alone prunes until it fits.
+        let plan = plan_capture_retention(&entries, 0, 0, 250);
+        assert_eq!(plan.prune_indices, vec![0, 2]);
+        assert_eq!(plan.kept_bytes, 300); // pinned bytes ride along
+                                          // All bounds disabled keeps everything.
+        let plan = plan_capture_retention(&entries, 0, 0, 0);
+        assert_eq!(plan.keep, 5);
+        assert_eq!(plan.prune_total(), 0);
+    }
+
+    #[test]
+    fn retention_flood_is_bounded_and_saturating() {
+        let entries: Vec<CaptureRetentionEntry> = (0..10_000)
+            .map(|_| entry(u64::MAX, u64::MAX, false))
+            .collect();
+        let plan = plan_capture_retention(&entries, 60, 10, 1_000);
+        assert_eq!(plan.scanned, MAX_RETENTION_ENTRIES);
+        assert!(plan.truncated);
+        assert_eq!(plan.prune_expired, MAX_RETENTION_ENTRIES);
+        assert_eq!(plan.keep, 0);
+        // Saturated, never wrapped back under a cap.
+        assert_eq!(plan.pruned_bytes, u64::MAX);
+        assert!(plan.summary().contains("more unscanned"));
+        assert_eq!(plan_capture_retention(&[], 60, 10, 10).scanned, 0);
     }
 }

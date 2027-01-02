@@ -1385,6 +1385,706 @@ impl A11yRuntime {
     }
 }
 
+// ------------------------------------------------------------------
+// Input-state snapshot, diff, and announcement planning
+// ------------------------------------------------------------------
+
+/// How many announcements a single diff may plan. A settings
+pub const MAX_PLANNED_ANNOUNCEMENTS: usize = 8;
+
+/// Dropped-announcement count as reported in a snapshot:
+const MAX_REPORTED_DROPPED: u64 = 1_000_000;
+
+fn mods_count(mods: Mods) -> u8 {
+    mods.shift as u8 + mods.ctrl as u8 + mods.alt as u8 + mods.meta as u8
+}
+
+/// Modifier transition between two observations: which
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModsTransition {
+    pub pressed: Mods,
+    pub released: Mods,
+}
+
+impl ModsTransition {
+    pub fn between(before: Mods, after: Mods) -> Self {
+        ModsTransition {
+            pressed: after.without(before),
+            released: before.without(after),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        !self.pressed.any() && !self.released.any()
+    }
+}
+
+/// A text-free digest of the whole accessibility/input
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct A11yInputSnapshot {
+    pub sticky_enabled: bool,
+    pub sticky_active: Mods,
+    pub sticky_locked: Mods,
+    pub filter_held: usize,
+    pub filter_delivered: usize,
+    pub mouse_drag_locked: bool,
+    pub mouse_button: MouseButtonKind,
+    pub dwell_progress_pct: u8,
+    pub announcements_queued: usize,
+    pub announcements_low: usize,
+    pub announcements_normal: usize,
+    pub announcements_high: usize,
+    pub oldest_announcement_ms: Option<u64>,
+    pub announcements_dropped: u64,
+    pub caption_present: bool,
+    pub osk_shift: bool,
+    pub osk_caps: bool,
+    pub osk_symbols: bool,
+}
+
+impl A11yInputSnapshot {
+    pub fn of(runtime: &A11yRuntime) -> Self {
+        let mut low = 0usize;
+        let mut normal = 0usize;
+        let mut high = 0usize;
+        // The queue is capped at MAX_ANNOUNCEMENTS by the
+        // announcer; take() keeps this scan bounded even if
+        // that invariant is ever broken by a future edit.
+        for (_, priority, _) in runtime.announcer.queue.iter().take(MAX_ANNOUNCEMENTS) {
+            match priority {
+                AnnouncePriority::Low => low += 1,
+                AnnouncePriority::Normal => normal += 1,
+                AnnouncePriority::High => high += 1,
+            }
+        }
+        let dwell = runtime.dwell_progress;
+        A11yInputSnapshot {
+            sticky_enabled: runtime.sticky.enabled,
+            sticky_active: runtime.sticky.active(),
+            sticky_locked: runtime.sticky.is_locked(),
+            filter_held: runtime.filter.held.len().min(32),
+            filter_delivered: runtime
+                .filter
+                .held
+                .iter()
+                .take(32)
+                .filter(|h| h.delivered)
+                .count(),
+            mouse_drag_locked: runtime.mouse_keys.drag_locked,
+            mouse_button: runtime.mouse_keys.button,
+            dwell_progress_pct: if dwell.is_finite() {
+                (dwell.clamp(0.0, 1.0) * 100.0) as u8
+            } else {
+                0
+            },
+            announcements_queued: low + normal + high,
+            announcements_low: low,
+            announcements_normal: normal,
+            announcements_high: high,
+            oldest_announcement_ms: runtime.announcer.queue.front().map(|(_, _, at)| *at),
+            announcements_dropped: runtime.announcer.dropped.min(MAX_REPORTED_DROPPED),
+            caption_present: runtime.announcer.caption.is_some(),
+            osk_shift: runtime.osk.shift,
+            osk_caps: runtime.osk.caps,
+            osk_symbols: runtime.osk.symbols,
+        }
+    }
+
+    pub fn is_quiescent(self) -> bool {
+        !self.sticky_active.any()
+            && self.filter_held == 0
+            && !self.mouse_drag_locked
+            && self.dwell_progress_pct == 0
+    }
+}
+
+/// What changed between two snapshots, as flags. Each flag
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct A11yInputDiff {
+    pub sticky_toggled: bool,
+    pub sticky_latched_changed: bool,
+    pub sticky_locked_changed: bool,
+    pub filter_held_changed: bool,
+    pub drag_lock_changed: bool,
+    pub mouse_button_changed: bool,
+    pub dwell_completed: bool,
+    pub announcements_dropped_increased: bool,
+    pub caption_appeared: bool,
+    pub caption_cleared: bool,
+    pub osk_layer_changed: bool,
+}
+
+impl A11yInputDiff {
+    pub fn between(before: A11yInputSnapshot, after: A11yInputSnapshot) -> Self {
+        A11yInputDiff {
+            sticky_toggled: before.sticky_enabled != after.sticky_enabled,
+            // Latched = active minus locked, on both sides.
+            sticky_latched_changed: before.sticky_active.without(before.sticky_locked)
+                != after.sticky_active.without(after.sticky_locked),
+            sticky_locked_changed: before.sticky_locked != after.sticky_locked,
+            filter_held_changed: before.filter_held != after.filter_held,
+            drag_lock_changed: before.mouse_drag_locked != after.mouse_drag_locked,
+            mouse_button_changed: before.mouse_button != after.mouse_button,
+            dwell_completed: before.dwell_progress_pct < 100 && after.dwell_progress_pct >= 100,
+            announcements_dropped_increased: after.announcements_dropped
+                > before.announcements_dropped,
+            caption_appeared: !before.caption_present && after.caption_present,
+            caption_cleared: before.caption_present && !after.caption_present,
+            osk_layer_changed: before.osk_symbols != after.osk_symbols
+                || before.osk_caps != after.osk_caps,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == A11yInputDiff::default()
+    }
+
+    pub fn announcement_plan(
+        self,
+        after: A11yInputSnapshot,
+    ) -> Vec<(AnnouncePriority, &'static str)> {
+        let mut plan: Vec<(AnnouncePriority, &'static str)> = Vec::new();
+        let mut push = |priority, text| {
+            if plan.len() < MAX_PLANNED_ANNOUNCEMENTS {
+                plan.push((priority, text));
+            }
+        };
+        if self.announcements_dropped_increased {
+            push(AnnouncePriority::High, "Some announcements were dropped");
+        }
+        if self.sticky_toggled {
+            push(
+                AnnouncePriority::Normal,
+                if after.sticky_enabled {
+                    "Sticky keys on"
+                } else {
+                    "Sticky keys off"
+                },
+            );
+        }
+        if self.sticky_locked_changed {
+            push(
+                AnnouncePriority::Normal,
+                if after.sticky_locked.any() {
+                    "Modifier locked"
+                } else {
+                    "Modifier unlocked"
+                },
+            );
+        }
+        if self.drag_lock_changed {
+            push(
+                AnnouncePriority::Normal,
+                if after.mouse_drag_locked {
+                    "Drag locked"
+                } else {
+                    "Drag released"
+                },
+            );
+        }
+        if self.dwell_completed {
+            push(AnnouncePriority::Normal, "Dwell click");
+        }
+        if self.sticky_latched_changed && after.sticky_active.any() {
+            push(AnnouncePriority::Low, "Modifier latched");
+        }
+        if self.mouse_button_changed {
+            push(AnnouncePriority::Low, "Mouse button changed");
+        }
+        if self.osk_layer_changed {
+            push(AnnouncePriority::Low, "Keyboard layer changed");
+        }
+        if self.caption_appeared {
+            push(AnnouncePriority::Low, "Caption shown");
+        }
+        plan
+    }
+}
+
+// ------------------------------------------------------------------
+// Voice-command catalog search + announcement drain planning
+// ------------------------------------------------------------------
+
+/// Longest voice-catalog query scanned, in chars. A recogniser
+/// buffer or pasted paragraph must not turn a catalog lookup
+/// into an unbounded scan; the catalog itself is fixed-size.
+pub const MAX_VOICE_CATALOG_QUERY_CHARS: usize = 64;
+/// Most hits one catalog search returns, however large the
+/// caller's limit is.
+pub const MAX_VOICE_CATALOG_HITS: usize = 16;
+
+/// One known voice command, for a help/settings surface that
+/// lists what can be said. `phrases` are the spellings
+/// [`parse_voice_command`] accepts for `intent` (first phrase
+/// is the canonical example); `destructive` mirrors
+/// [`VoiceIntent::destructive`] so a surface can badge the
+/// commands that need confirmation without re-deriving it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceCatalogEntry {
+    pub intent: VoiceIntent,
+    pub label: &'static str,
+    pub phrases: &'static [&'static str],
+    pub destructive: bool,
+}
+
+const fn entry(
+    intent: VoiceIntent,
+    label: &'static str,
+    phrases: &'static [&'static str],
+    destructive: bool,
+) -> VoiceCatalogEntry {
+    VoiceCatalogEntry {
+        intent,
+        label,
+        phrases,
+        destructive,
+    }
+}
+
+#[rustfmt::skip]
+static VOICE_CATALOG: [VoiceCatalogEntry; 15] = [
+    entry(VoiceIntent::OpenLauncher, "Open launcher", &["open launcher", "open start", "show launcher", "start menu"], false),
+    entry(VoiceIntent::OpenSearch, "Open search", &["open search", "search"], false),
+    entry(VoiceIntent::OpenQuickSettings, "Open quick settings", &["open quick settings", "quick settings", "control center"], false),
+    entry(VoiceIntent::OpenNotifications, "Open notifications", &["open notifications", "notifications", "notification center"], false),
+    entry(VoiceIntent::OpenWidgets, "Open widgets", &["open widgets", "widgets"], false),
+    entry(VoiceIntent::ShowDesktop, "Show desktop", &["show desktop", "desktop"], false),
+    entry(VoiceIntent::ClosePanel, "Close panel", &["close", "close panel", "escape", "go back"], false),
+    entry(VoiceIntent::SwitchWorkspaceNext, "Next workspace", &["next workspace", "switch workspace"], false),
+    entry(VoiceIntent::SwitchWorkspacePrev, "Previous workspace", &["previous workspace", "prev workspace"], false),
+    entry(VoiceIntent::ScrollDown, "Scroll down", &["scroll down"], false),
+    entry(VoiceIntent::ScrollUp, "Scroll up", &["scroll up"], false),
+    entry(VoiceIntent::Click, "Click", &["click", "select"], false),
+    entry(VoiceIntent::Lock, "Lock screen", &["lock", "lock screen", "lock the screen"], true),
+    entry(VoiceIntent::Shutdown, "Shut down", &["shut down", "shutdown", "power off", "poweroff"], true),
+    entry(VoiceIntent::Restart, "Restart", &["restart", "reboot"], true),
+];
+
+/// Every catalogued voice command, in parser order. The
+/// `Unknown` intent is deliberately absent: it is the
+/// no-match bucket, not a command a surface should offer.
+pub fn voice_intent_catalog() -> &'static [VoiceCatalogEntry] {
+    &VOICE_CATALOG
+}
+
+/// One catalog search hit: the entry, the phrase that matched
+/// best (the example to show), and a deterministic score
+/// (100 exact phrase, 80 phrase prefix, 70 label prefix,
+/// 50 phrase contains, 40 label contains).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceCatalogHit {
+    pub label: &'static str,
+    pub example_phrase: &'static str,
+    pub destructive: bool,
+    pub score: u8,
+}
+
+/// Result of [`search_voice_catalog`]: ranked hits plus how
+/// many entries matched in total, so a surface can say
+/// "showing 4 of 9" instead of silently truncating.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VoiceCatalogSearch {
+    pub hits: Vec<VoiceCatalogHit>,
+    pub total_matches: usize,
+    pub truncated: bool,
+}
+
+/// Search the voice-command catalog by label or spoken phrase.
+/// The query is bounded to [`MAX_VOICE_CATALOG_QUERY_CHARS`]
+/// chars, lowercased, and whitespace-collapsed — the same
+/// normalisation spirit as the parser, so "  LOCK   screen "
+/// finds the lock command. An empty query matches nothing
+/// (a help surface lists the full catalog instead). At most
+/// `limit` hits return, clamped to [`MAX_VOICE_CATALOG_HITS`];
+/// ties keep catalog order, so results are deterministic.
+pub fn search_voice_catalog(query: &str, limit: usize) -> VoiceCatalogSearch {
+    let bounded: String = query.chars().take(MAX_VOICE_CATALOG_QUERY_CHARS).collect();
+    let needle = bounded
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if needle.is_empty() {
+        return VoiceCatalogSearch::default();
+    }
+    let mut scored: Vec<(usize, VoiceCatalogHit)> = Vec::new();
+    for (index, entry) in voice_intent_catalog().iter().enumerate() {
+        let label = entry.label.to_lowercase();
+        let mut best: Option<(u8, &'static str)> = None;
+        for phrase in entry.phrases {
+            let score = if *phrase == needle {
+                100
+            } else if phrase.starts_with(&needle) {
+                80
+            } else if phrase.contains(&needle) {
+                50
+            } else {
+                0
+            };
+            if score > 0 && best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, phrase));
+            }
+        }
+        let label_score = if label.starts_with(&needle) {
+            70
+        } else if label.contains(&needle) {
+            40
+        } else {
+            0
+        };
+        if label_score > 0 && best.is_none_or(|(b, _)| label_score > b) {
+            best = Some((label_score, entry.phrases[0]));
+        }
+        if let Some((score, example_phrase)) = best {
+            scored.push((
+                index,
+                VoiceCatalogHit {
+                    label: entry.label,
+                    example_phrase,
+                    destructive: entry.destructive,
+                    score,
+                },
+            ));
+        }
+    }
+    scored.sort_by(|a, b| b.1.score.cmp(&a.1.score).then(a.0.cmp(&b.0)));
+    let total_matches = scored.len();
+    let hits: Vec<VoiceCatalogHit> = scored
+        .into_iter()
+        .take(limit.min(MAX_VOICE_CATALOG_HITS))
+        .map(|(_, hit)| hit)
+        .collect();
+    VoiceCatalogSearch {
+        truncated: total_matches > hits.len(),
+        hits,
+        total_matches,
+    }
+}
+
+/// Most announcements one drain plan schedules. The announcer
+/// queue itself caps at 32; a plan asking for more is clamped
+/// rather than promising speech that cannot be queued.
+pub const MAX_ANNOUNCEMENT_DRAIN: usize = 32;
+/// Assumed speaking time per announcement for drain estimates.
+/// A planning constant, not a speech-engine measurement.
+pub const ANNOUNCEMENT_ESTIMATE_MS: u64 = 1_200;
+/// Queue age past which the oldest announcement counts as
+/// stale: speaking it late may describe a surface that has
+/// already changed, so a surface can flag or drop it.
+pub const ANNOUNCEMENT_STALE_MS: u64 = 30_000;
+
+/// One priority band of an [`AnnouncementDrainPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnnouncementDrainStep {
+    pub priority: AnnouncePriority,
+    pub count: usize,
+}
+
+/// How a queued announcement backlog would drain under a
+/// per-turn budget: high priority first, then normal, then
+/// low — the order a narrator surface should speak in when
+/// it cannot say everything at once. Counts come from an
+/// [`A11yInputSnapshot`] (text-free, like the snapshot), so
+/// planning never touches announcement contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnnouncementDrainPlan {
+    pub steps: Vec<AnnouncementDrainStep>,
+    /// Announcements scheduled in this plan.
+    pub scheduled: usize,
+    /// Queued announcements left for a later turn.
+    pub deferred: usize,
+    /// Estimated speaking time for the scheduled band.
+    pub estimated_ms: u64,
+    /// Age of the oldest queued announcement, when known. A
+    /// future stamp (clock step) reads as age zero, never a
+    /// wrapped huge age.
+    pub oldest_age_ms: Option<u64>,
+    pub oldest_stale: bool,
+    /// Announcements the announcer already dropped, carried
+    /// through so a surface can surface the loss.
+    pub dropped: u64,
+}
+
+impl AnnouncementDrainPlan {
+    /// One bounded line, e.g. `3 announcements queued, about
+    /// 4s to speak, 1 deferred`.
+    pub fn summary_line(&self) -> String {
+        let total = self.scheduled.saturating_add(self.deferred);
+        if total == 0 {
+            return "No announcements queued".to_string();
+        }
+        let secs = self.estimated_ms.div_ceil(1000);
+        let mut line = format!("{total} announcements queued, about {secs}s to speak");
+        if self.deferred > 0 {
+            line.push_str(&format!(", {} deferred", self.deferred));
+        }
+        if self.oldest_stale {
+            line.push_str(", oldest is stale");
+        }
+        line
+    }
+}
+
+/// Plan draining the snapshot's announcement queue within
+/// `budget` announcements this turn (clamped to
+/// [`MAX_ANNOUNCEMENT_DRAIN`]). Snapshot counts are public
+/// fields, so each band is capped at the drain maximum
+/// before planning: a forged snapshot cannot make the plan
+/// promise unbounded speech or overflow the estimate.
+pub fn plan_announcement_drain(
+    snapshot: A11yInputSnapshot,
+    now_ms: u64,
+    budget: usize,
+) -> AnnouncementDrainPlan {
+    let bands = [
+        (
+            AnnouncePriority::High,
+            snapshot.announcements_high.min(MAX_ANNOUNCEMENT_DRAIN),
+        ),
+        (
+            AnnouncePriority::Normal,
+            snapshot.announcements_normal.min(MAX_ANNOUNCEMENT_DRAIN),
+        ),
+        (
+            AnnouncePriority::Low,
+            snapshot.announcements_low.min(MAX_ANNOUNCEMENT_DRAIN),
+        ),
+    ];
+    let total: usize = bands.iter().map(|(_, count)| *count).sum();
+    let mut remaining = budget.min(MAX_ANNOUNCEMENT_DRAIN);
+    let mut steps = Vec::new();
+    let mut scheduled = 0usize;
+    for (priority, count) in bands {
+        let take = count.min(remaining);
+        if take > 0 {
+            steps.push(AnnouncementDrainStep {
+                priority,
+                count: take,
+            });
+            scheduled += take;
+            remaining -= take;
+        }
+    }
+    let oldest_age_ms = snapshot
+        .oldest_announcement_ms
+        .map(|at| now_ms.saturating_sub(at));
+    AnnouncementDrainPlan {
+        steps,
+        scheduled,
+        deferred: total.saturating_sub(scheduled),
+        estimated_ms: (scheduled as u64).saturating_mul(ANNOUNCEMENT_ESTIMATE_MS),
+        oldest_stale: oldest_age_ms.is_some_and(|age| age > ANNOUNCEMENT_STALE_MS),
+        oldest_age_ms,
+        dropped: snapshot.announcements_dropped.min(MAX_REPORTED_DROPPED),
+    }
+}
+
+#[cfg(test)]
+mod shell_scope_a11y_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn voice_catalog_is_consistent_and_complete() {
+        let catalog = voice_intent_catalog();
+        assert_eq!(catalog.len(), 15);
+        let mut labels: Vec<&str> = catalog.iter().map(|e| e.label).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), 15, "labels must be unique");
+        for entry in catalog {
+            assert!(!entry.phrases.is_empty(), "{} has no phrases", entry.label);
+            assert_eq!(
+                entry.destructive,
+                entry.intent.destructive(),
+                "{} destructive flag drifted from the parser",
+                entry.label
+            );
+            assert!(
+                !matches!(entry.intent, VoiceIntent::Unknown(_)),
+                "Unknown is not a catalogued command"
+            );
+        }
+        assert_eq!(
+            catalog.iter().filter(|e| e.destructive).count(),
+            3,
+            "lock, shutdown, restart"
+        );
+    }
+
+    #[test]
+    fn voice_catalog_search_ranks_and_bounds() {
+        let exact = search_voice_catalog("  LOCK   screen ", 8);
+        assert_eq!(exact.hits[0].label, "Lock screen");
+        assert_eq!(exact.hits[0].score, 100);
+        assert!(exact.hits[0].destructive);
+        // Prefix beats contains; ties keep catalog order.
+        let open = search_voice_catalog("open", 2);
+        assert_eq!(open.total_matches, 5);
+        assert_eq!(open.hits.len(), 2);
+        assert!(open.truncated);
+        assert_eq!(open.hits[0].label, "Open launcher");
+        assert!(open.hits.iter().all(|h| h.score == 80));
+        // Empty and hostile queries match nothing, never panic.
+        assert_eq!(search_voice_catalog("   ", 8).total_matches, 0);
+        let long = "x".repeat(100_000);
+        assert_eq!(search_voice_catalog(&long, usize::MAX).total_matches, 0);
+        // Limit zero still reports the match count honestly.
+        let none = search_voice_catalog("scroll", 0);
+        assert_eq!(none.total_matches, 2);
+        assert!(none.hits.is_empty() && none.truncated);
+    }
+
+    #[test]
+    fn announcement_drain_orders_by_priority_within_budget() {
+        let snapshot = A11yInputSnapshot {
+            announcements_low: 5,
+            announcements_normal: 3,
+            announcements_high: 2,
+            oldest_announcement_ms: Some(1_000),
+            announcements_dropped: 4,
+            ..Default::default()
+        };
+        let plan = plan_announcement_drain(snapshot, 2_000, 6);
+        assert_eq!(
+            plan.steps,
+            vec![
+                AnnouncementDrainStep {
+                    priority: AnnouncePriority::High,
+                    count: 2
+                },
+                AnnouncementDrainStep {
+                    priority: AnnouncePriority::Normal,
+                    count: 3
+                },
+                AnnouncementDrainStep {
+                    priority: AnnouncePriority::Low,
+                    count: 1
+                },
+            ]
+        );
+        assert_eq!(plan.scheduled, 6);
+        assert_eq!(plan.deferred, 4);
+        assert_eq!(plan.estimated_ms, 6 * ANNOUNCEMENT_ESTIMATE_MS);
+        assert_eq!(plan.oldest_age_ms, Some(1_000));
+        assert!(!plan.oldest_stale);
+        assert_eq!(plan.dropped, 4);
+        assert!(plan.summary_line().contains("10 announcements queued"));
+        assert!(plan.summary_line().contains("4 deferred"));
+    }
+
+    #[test]
+    fn announcement_drain_handles_stale_future_and_forged_counts() {
+        let stale = A11yInputSnapshot {
+            announcements_normal: 1,
+            oldest_announcement_ms: Some(0),
+            ..Default::default()
+        };
+        let plan = plan_announcement_drain(stale, ANNOUNCEMENT_STALE_MS + 1, 8);
+        assert!(plan.oldest_stale);
+        assert!(plan.summary_line().contains("oldest is stale"));
+        // Future stamp: age zero, not a wrapped eternity.
+        let future = A11yInputSnapshot {
+            announcements_high: 1,
+            oldest_announcement_ms: Some(u64::MAX),
+            announcements_dropped: u64::MAX,
+            ..Default::default()
+        };
+        let plan = plan_announcement_drain(future, 10, usize::MAX);
+        assert_eq!(plan.oldest_age_ms, Some(0));
+        assert_eq!(plan.dropped, MAX_REPORTED_DROPPED);
+        // Forged band counts cap at the drain maximum.
+        let forged = A11yInputSnapshot {
+            announcements_low: usize::MAX,
+            announcements_normal: usize::MAX,
+            announcements_high: usize::MAX,
+            ..Default::default()
+        };
+        let plan = plan_announcement_drain(forged, 0, usize::MAX);
+        assert_eq!(plan.scheduled, MAX_ANNOUNCEMENT_DRAIN);
+        assert_eq!(plan.deferred, 2 * MAX_ANNOUNCEMENT_DRAIN);
+        assert_eq!(
+            plan_announcement_drain(A11yInputSnapshot::default(), 0, 8).summary_line(),
+            "No announcements queued"
+        );
+    }
+}
+#[cfg(test)]
+mod shell_scope_a11y_tests {
+    use super::*;
+
+    #[test]
+    fn shell_scope_mods_transition_is_set_arithmetic() {
+        let before = Mods {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let after = Mods {
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+        let t = ModsTransition::between(before, after);
+        assert!(t.pressed.alt && !t.pressed.ctrl);
+        assert!(t.released.ctrl && !t.released.shift);
+        assert!(!t.is_empty());
+        assert!(ModsTransition::between(before, before).is_empty());
+    }
+
+    #[test]
+    fn shell_scope_snapshot_is_text_free_and_quiescent_after_clear() {
+        let mut rt = A11yRuntime::default();
+        rt.sticky.enabled = true;
+        rt.sticky.modifier_pressed(
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            0,
+            true,
+            true,
+        );
+        rt.mouse_keys.drag_locked = true;
+        rt.dwell_progress = f32::NAN;
+        let snap = A11yInputSnapshot::of(&rt);
+        assert_eq!(mods_count(snap.sticky_active), 1);
+        assert_eq!(snap.dwell_progress_pct, 0, "NaN never reads complete");
+        assert!(!snap.is_quiescent());
+        rt.clear_transient();
+        assert!(A11yInputSnapshot::of(&rt).is_quiescent());
+    }
+
+    #[test]
+    fn shell_scope_diff_plan_is_capped_fixed_strings() {
+        let before = A11yInputSnapshot::default();
+        let mut after = A11yInputSnapshot {
+            sticky_enabled: true,
+            sticky_active: Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            sticky_locked: Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            mouse_drag_locked: true,
+            dwell_progress_pct: 100,
+            announcements_dropped: 3,
+            caption_present: true,
+            osk_symbols: true,
+            ..Default::default()
+        };
+        after.mouse_button = MouseButtonKind::Right;
+        let diff = A11yInputDiff::between(before, after);
+        assert!(!diff.is_empty());
+        let plan = diff.announcement_plan(after);
+        assert!(plan.len() <= MAX_PLANNED_ANNOUNCEMENTS);
+        assert_eq!(plan[0].0, AnnouncePriority::High);
+        assert!(plan.iter().any(|(_, t)| *t == "Sticky keys on"));
+        assert!(A11yInputDiff::between(after, after).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

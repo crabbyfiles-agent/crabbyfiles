@@ -164,10 +164,12 @@ the workflows are currently disabled (last runs 2026-12-26).
       and Glass, since unit equivalence does not prove the
       rendered result is unchanged.
 - [ ] Agent catalog count reconciliation: `CATALOG_PIN` in
-      `crates/crabby-agent/src/apps.rs` is 1305 (measured
-      2026-12-26; its own comment calls the +10 over 1295
-      provisional facade descriptor drift, with the providers
-      count unchanged manual-to-facade), while the bus, host,
+      `crates/crabby-agent/src/apps.rs` is 1318 (1305 measured
+      2026-12-26, then +1 `files.send_to`, +8 notes
+      saved-search and +4 browser local-search verbs; its own
+      comment calls the original +10 over 1295 provisional
+      facade descriptor drift, with the providers count
+      unchanged manual-to-facade), while the bus, host,
       and ttev tests still assert 1295 descriptors. Document
       which registry each number describes, or fix the stale
       assertions, and verify the count a real MCP/IPC client
@@ -332,6 +334,24 @@ is not lost while they wait.
 - [ ] Live Properties dialog proof (Light/Dark/Glass) editing
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
+
+## Explorer AIFF/AIFC + AVI tag editing owed (2027-01-01, chief lane)
+- [ ] Real producer corpus: ffmpeg/Audacity/Logic AIFF/AIFC
+      files incl. embedded `ID3 ` chunks (incl. multiple
+      copies), `(c) `/`COMT`/`MARK` chunks, legacy-encoded
+      text, and a chunk-shaped trailer past the FORM end;
+      ffmpeg/VirtualDub/camera AVI files incl. INFO before
+      and after `movi`, absolute and movi-relative `idx1`
+      dialects, OpenDML files (must refuse rewrites
+      untouched), and non-whole frame rates; edit/strip
+      Title/Artist/Comment (AIFF) and Title/Artist/Track
+      (AVI), verify playback/seeking and tag round-trip in
+      ffprobe/VLC/Windows Explorer/macOS Finder, media bytes
+      unchanged, idx1 still lands on frame chunks.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing an AIFF file's and an AVI file's Details
+      fields and comments-only/all-tags strip, on Linux VM
+      and real Windows/macOS hardware.
 
 ## How agents use this file
 
@@ -1915,6 +1935,16 @@ is not lost while they wait.
       renders only so far. Saved searches in a store written
       by this build refuse to load in older builds (unknown
       `saved-search` record) — downgrade path unverified.
+- [ ] Notes saved-search export/import (2027-01-01, chief
+      lane): markdown sidecar + ENEX marker-note round-trips,
+      corrupt/duplicate/clauseless/cap refusal and legacy
+      imports are VM unit-tested only. Owed: real Evernote
+      import of an ENEX carrying the marker note (extension
+      element ignored, readable note lands), an older Crabby
+      build importing a new markdown export folder (sidecar
+      lands as an ordinary note there), and a designed
+      folder-sync manifest version if saved searches are to
+      sync (identity/clocks/tombstones/order merge).
 
 - [ ] Notes graphical date picker (2026-12-22, chief lane 5):
       real-host click/keyboard/AT pass over the Remind-panel

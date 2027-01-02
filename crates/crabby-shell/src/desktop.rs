@@ -1544,3 +1544,355 @@ mod scope_tests {
         assert_eq!(desktop_digest(&[], now, 0).summary(), "Desktop is empty");
     }
 }
+
+// ---------------------------------------------------------------- cleanup / search planners
+//
+// Additive, non-visual planners over a desktop scan: which
+// entries a cleanup review would surface and ranked search hits. Pure reads; results carry indices and
+// counts only, never entry names or paths, so a sensitive
+// filename cannot leak through a plan or its summary. Every
+// scan is bounded and invalid input fails closed.
+
+/// Most entries one desktop planner scan reads.
+pub const MAX_DESKTOP_PLAN_SCAN: usize = 4_096;
+/// Most hits one desktop search returns.
+pub const MAX_DESKTOP_SEARCH_RESULTS: usize = 64;
+/// Most cleanup candidates one plan lists (counts stay exact
+/// over the scanned prefix even when the list is capped).
+pub const MAX_DESKTOP_CLEANUP_CANDIDATES: usize = 128;
+const MAX_DESKTOP_QUERY_CHARS: usize = 64;
+const MAX_DESKTOP_NAME_PROBE_CHARS: usize = 256;
+
+fn desktop_query_key(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().take(MAX_DESKTOP_QUERY_CHARS + 1).count() > MAX_DESKTOP_QUERY_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn desktop_name_key(name: &str) -> (String, bool) {
+    let capped: String = name.chars().take(MAX_DESKTOP_NAME_PROBE_CHARS).collect();
+    let truncated =
+        name.chars().take(MAX_DESKTOP_NAME_PROBE_CHARS + 1).count() > MAX_DESKTOP_NAME_PROBE_CHARS;
+    (capped.to_ascii_lowercase(), truncated)
+}
+
+/// Why a cleanup plan was refused whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopCleanupRefusal {
+    NegativeStaleWindow,
+    ZeroLargeThreshold,
+}
+
+impl DesktopCleanupRefusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DesktopCleanupRefusal::NegativeStaleWindow => "negative-stale-window",
+            DesktopCleanupRefusal::ZeroLargeThreshold => "zero-large-threshold",
+        }
+    }
+}
+
+/// Primary reason one entry is a cleanup candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopCleanupReason {
+    StaleAndLarge,
+    Stale,
+    Large,
+}
+
+/// Cleanup-review plan over a desktop scan. Candidates are
+/// non-folder entries that are stale and/or large, in scan
+/// order, by index only. Folders are counted but never
+/// candidates (their size is not walked). Duplicate-name,
+/// future-dated, and unknown-modified entries are reported
+/// as counts for the reviewer, never auto-candidates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopCleanupPlan {
+    pub total: usize,
+    pub scanned: usize,
+    pub stale: usize,
+    pub large: usize,
+    pub future_dated: usize,
+    pub unknown_modified: usize,
+    /// Later entries whose folded name repeats an earlier one.
+    pub duplicate_names: usize,
+    pub candidates: Vec<usize>,
+    pub candidate_reasons: Vec<DesktopCleanupReason>,
+    pub truncated: bool,
+    pub refusal: Option<DesktopCleanupRefusal>,
+}
+
+impl DesktopCleanupPlan {
+    pub fn summary(&self) -> String {
+        match self.refusal {
+            Some(refusal) => format!("desktop cleanup refused: {}", refusal.as_str()),
+            None => format!(
+                "desktop cleanup: {} candidate(s), {} stale, {} large, {} duplicate name(s){}",
+                self.candidates.len(),
+                self.stale,
+                self.large,
+                self.duplicate_names,
+                if self.truncated { " (truncated)" } else { "" }
+            ),
+        }
+    }
+}
+
+pub fn plan_desktop_cleanup(
+    entries: &[DesktopEntry],
+    now_unix: i64,
+    stale_after_secs: i64,
+    large_bytes: u64,
+) -> DesktopCleanupPlan {
+    let mut plan = DesktopCleanupPlan {
+        total: entries.len(),
+        scanned: 0,
+        stale: 0,
+        large: 0,
+        future_dated: 0,
+        unknown_modified: 0,
+        duplicate_names: 0,
+        candidates: Vec::new(),
+        candidate_reasons: Vec::new(),
+        truncated: entries.len() > MAX_DESKTOP_PLAN_SCAN,
+        refusal: None,
+    };
+    if stale_after_secs < 0 {
+        plan.refusal = Some(DesktopCleanupRefusal::NegativeStaleWindow);
+        return plan;
+    }
+    if large_bytes == 0 {
+        plan.refusal = Some(DesktopCleanupRefusal::ZeroLargeThreshold);
+        return plan;
+    }
+    let mut seen_names: std::collections::HashSet<String> = Default::default();
+    for (index, entry) in entries.iter().take(MAX_DESKTOP_PLAN_SCAN).enumerate() {
+        plan.scanned += 1;
+        let (name_key, name_truncated) = desktop_name_key(&entry.name);
+        plan.truncated |= name_truncated;
+        if !seen_names.insert(name_key) {
+            plan.duplicate_names = plan.duplicate_names.saturating_add(1);
+        }
+        if entry.modified <= 0 {
+            plan.unknown_modified = plan.unknown_modified.saturating_add(1);
+        } else if entry.modified > now_unix {
+            plan.future_dated = plan.future_dated.saturating_add(1);
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        let stale = entry.modified > 0
+            && entry.modified <= now_unix
+            && now_unix.saturating_sub(entry.modified) > stale_after_secs;
+        let large = entry.size >= large_bytes;
+        if stale {
+            plan.stale = plan.stale.saturating_add(1);
+        }
+        if large {
+            plan.large = plan.large.saturating_add(1);
+        }
+        if stale || large {
+            if plan.candidates.len() < MAX_DESKTOP_CLEANUP_CANDIDATES {
+                plan.candidates.push(index);
+                plan.candidate_reasons.push(match (stale, large) {
+                    (true, true) => DesktopCleanupReason::StaleAndLarge,
+                    (true, false) => DesktopCleanupReason::Stale,
+                    _ => DesktopCleanupReason::Large,
+                });
+            } else {
+                plan.truncated = true;
+            }
+        }
+    }
+    plan
+}
+
+/// How one desktop search hit matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopMatchKind {
+    ExactName,
+    NamePrefix,
+    NameContains,
+    KindLabel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopSearchHit {
+    pub index: usize,
+    pub kind: EntryKind,
+    pub match_kind: DesktopMatchKind,
+    pub score: u8,
+}
+
+/// Ranked desktop search result: indices only, the query is
+/// never echoed back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopSearch {
+    pub hits: Vec<DesktopSearchHit>,
+    pub total: usize,
+    pub scanned: usize,
+    pub truncated: bool,
+    /// Empty/overlong/control query, or a zero limit.
+    pub refused: bool,
+}
+
+pub fn search_desktop_entries(
+    entries: &[DesktopEntry],
+    query: &str,
+    kind_filter: Option<EntryKind>,
+    limit: usize,
+) -> DesktopSearch {
+    let mut out = DesktopSearch {
+        hits: Vec::new(),
+        total: entries.len(),
+        scanned: 0,
+        truncated: entries.len() > MAX_DESKTOP_PLAN_SCAN,
+        refused: false,
+    };
+    let Some(needle) = desktop_query_key(query) else {
+        out.refused = true;
+        return out;
+    };
+    if limit == 0 {
+        out.refused = true;
+        return out;
+    }
+    for (index, entry) in entries.iter().take(MAX_DESKTOP_PLAN_SCAN).enumerate() {
+        out.scanned += 1;
+        if kind_filter.is_some_and(|kind| kind != entry.kind) {
+            continue;
+        }
+        let (name_key, name_truncated) = desktop_name_key(&entry.name);
+        out.truncated |= name_truncated;
+        let matched = if name_key == needle {
+            Some((DesktopMatchKind::ExactName, 100))
+        } else if name_key.starts_with(&needle) {
+            Some((DesktopMatchKind::NamePrefix, 80))
+        } else if name_key.contains(&needle) {
+            Some((DesktopMatchKind::NameContains, 50))
+        } else if entry.kind.label().to_ascii_lowercase().contains(&needle) {
+            Some((DesktopMatchKind::KindLabel, 20))
+        } else {
+            None
+        };
+        if let Some((match_kind, score)) = matched {
+            out.hits.push(DesktopSearchHit {
+                index,
+                kind: entry.kind,
+                match_kind,
+                score,
+            });
+        }
+    }
+    out.hits
+        .sort_by_key(|hit| (std::cmp::Reverse(hit.score), hit.index));
+    out.hits.truncate(limit.min(MAX_DESKTOP_SEARCH_RESULTS));
+    out
+}
+
+#[cfg(test)]
+mod cleanup_search_tests {
+    use super::*;
+
+    fn entry(name: &str, kind: EntryKind, size: u64, modified: i64) -> DesktopEntry {
+        DesktopEntry {
+            name: name.to_string(),
+            path: PathBuf::from(name),
+            kind,
+            size,
+            modified,
+        }
+    }
+
+    #[test]
+    fn cleanup_plan_candidates_counts_and_refusals() {
+        let now = 1_000_000;
+        let entries = vec![
+            entry("Docs", EntryKind::Folder, 0, now - 900_000),
+            entry("old-big.zip", EntryKind::Archive, 9_000, now - 900_000),
+            entry("OLD-BIG.ZIP", EntryKind::Archive, 10, now - 10),
+            entry("fresh.png", EntryKind::Image, 9_500, now - 10),
+            entry("future.txt", EntryKind::Text, 1, now + 500),
+            entry("unknown.txt", EntryKind::Text, 1, 0),
+        ];
+        let plan = plan_desktop_cleanup(&entries, now, 100_000, 5_000);
+        assert_eq!(plan.refusal, None);
+        assert_eq!((plan.total, plan.scanned), (6, 6));
+        assert_eq!((plan.stale, plan.large), (1, 2));
+        assert_eq!((plan.future_dated, plan.unknown_modified), (1, 1));
+        assert_eq!(plan.duplicate_names, 1);
+        // Folder never a candidate; indices only, no names.
+        assert_eq!(plan.candidates, [1, 3]);
+        assert_eq!(
+            plan.candidate_reasons,
+            [
+                DesktopCleanupReason::StaleAndLarge,
+                DesktopCleanupReason::Large
+            ]
+        );
+        assert!(!format!("{plan:?}").contains("old-big"));
+        assert!(plan.summary().contains("2 candidate(s)"));
+
+        let refused = plan_desktop_cleanup(&entries, now, -1, 5_000);
+        assert_eq!(
+            refused.refusal,
+            Some(DesktopCleanupRefusal::NegativeStaleWindow)
+        );
+        assert!(refused.candidates.is_empty() && refused.scanned == 0);
+        assert_eq!(
+            plan_desktop_cleanup(&entries, now, 0, 0).refusal,
+            Some(DesktopCleanupRefusal::ZeroLargeThreshold)
+        );
+    }
+
+    #[test]
+    fn desktop_search_ranks_filters_and_refuses() {
+        let entries = vec![
+            entry("report-final.txt", EntryKind::Text, 1, 0),
+            entry("report", EntryKind::Folder, 0, 0),
+            entry("my-report.png", EntryKind::Image, 1, 0),
+            entry("photo.png", EntryKind::Image, 1, 0),
+        ];
+        let hits = search_desktop_entries(&entries, "REPORT", None, 64);
+        assert!(!hits.refused);
+        let indices: Vec<usize> = hits.hits.iter().map(|h| h.index).collect();
+        assert_eq!(indices, [1, 0, 2]);
+        assert_eq!(hits.hits[0].match_kind, DesktopMatchKind::ExactName);
+        // Kind filter and limit apply after ranking.
+        let hits = search_desktop_entries(&entries, "report", Some(EntryKind::Image), 1);
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].index, 2);
+        // Kind-label match finds images by their label.
+        let hits = search_desktop_entries(&entries, "image", None, 64);
+        assert_eq!(hits.hits.len(), 2);
+        assert!(hits
+            .hits
+            .iter()
+            .all(|h| h.match_kind == DesktopMatchKind::KindLabel));
+        for bad in ["", "  ", "a\nb"] {
+            assert!(search_desktop_entries(&entries, bad, None, 8).refused);
+        }
+        assert!(search_desktop_entries(&entries, &"x".repeat(65), None, 8).refused);
+        assert!(search_desktop_entries(&entries, "report", None, 0).refused);
+    }
+
+    #[test]
+    fn desktop_planners_bound_flooded_scans() {
+        let entries: Vec<DesktopEntry> = (0..5_000)
+            .map(|i| entry(&format!("file{i}.txt"), EntryKind::Text, 9_999, 1))
+            .collect();
+        let plan = plan_desktop_cleanup(&entries, 1_000_000, 10, 100);
+        assert_eq!(plan.scanned, MAX_DESKTOP_PLAN_SCAN);
+        assert_eq!(plan.candidates.len(), MAX_DESKTOP_CLEANUP_CANDIDATES);
+        assert!(plan.truncated);
+        let hits = search_desktop_entries(&entries, "file", None, 10_000);
+        assert_eq!(hits.scanned, MAX_DESKTOP_PLAN_SCAN);
+        assert_eq!(hits.hits.len(), MAX_DESKTOP_SEARCH_RESULTS);
+        assert!(hits.truncated);
+    }
+}

@@ -553,3 +553,173 @@ mod scope_tests {
         assert!(QuickPreset::Travel.is_active(&s));
     }
 }
+
+// ---------- state diff + radio recovery plan ----------
+
+/// What changed between two Quick Settings snapshots, by tile
+/// label only. Detail text is compared but never copied into the
+/// diff, so a screen-reader announcement or log line built from
+/// it cannot echo a volume/interface string it did not need.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuickStateDiff {
+    pub turned_on: Vec<&'static str>,
+    pub turned_off: Vec<&'static str>,
+    /// Same on/off, different detail (e.g. volume moved).
+    pub detail_changed: Vec<&'static str>,
+    pub unchanged: usize,
+}
+
+pub fn quick_state_diff(
+    before: &Settings,
+    after: &Settings,
+    interfaces_up: usize,
+) -> QuickStateDiff {
+    let a = tiles(before, interfaces_up);
+    let b = tiles(after, interfaces_up);
+    let mut diff = QuickStateDiff::default();
+    for (x, y) in a.iter().zip(b.iter()) {
+        if !x.on && y.on {
+            diff.turned_on.push(y.label);
+        } else if x.on && !y.on {
+            diff.turned_off.push(y.label);
+        } else if x.detail != y.detail {
+            diff.detail_changed.push(y.label);
+        } else {
+            diff.unchanged += 1;
+        }
+    }
+    diff
+}
+
+impl QuickStateDiff {
+    pub fn is_empty(&self) -> bool {
+        self.turned_on.is_empty() && self.turned_off.is_empty() && self.detail_changed.is_empty()
+    }
+
+    /// Short announcement, e.g. "Wi-Fi on, Mute off".
+    pub fn announcement(&self) -> String {
+        if self.is_empty() {
+            return "No quick settings changed".to_string();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for label in &self.turned_on {
+            parts.push(format!("{label} on"));
+        }
+        for label in &self.turned_off {
+            parts.push(format!("{label} off"));
+        }
+        for label in &self.detail_changed {
+            parts.push(format!("{label} updated"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// One step of a radio recovery plan: the settings toggle plus
+/// the backend command fallbacks the integrator tries in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadioRecoveryStep {
+    pub apply_id: &'static str,
+    pub label: &'static str,
+    pub desired_on: bool,
+    pub commands: Vec<Vec<String>>,
+}
+
+/// Plan to bring radios back after airplane mode (or a Wi-Fi
+/// radio that is stored on with no interface up). Planning only:
+/// nothing is executed here. Airplane is switched off first so
+/// the Wi-Fi/Bluetooth steps are not suppressed, and only radios
+/// the user had stored on are restored — recovery never turns
+/// on a radio that was off before.
+pub fn radio_recovery_plan(s: &Settings, interfaces_up: usize) -> Vec<RadioRecoveryStep> {
+    let mut steps = Vec::new();
+    if s.airplane_mode {
+        steps.push(RadioRecoveryStep {
+            apply_id: "network.airplane_radio",
+            label: "Airplane mode",
+            desired_on: false,
+            commands: airplane_commands(false),
+        });
+        if s.wifi {
+            steps.push(RadioRecoveryStep {
+                apply_id: "network.wifi_radio",
+                label: "Wi-Fi",
+                desired_on: true,
+                commands: wifi_commands(true),
+            });
+        }
+        if s.bluetooth_enabled {
+            steps.push(RadioRecoveryStep {
+                apply_id: "network.bluetooth",
+                label: "Bluetooth",
+                desired_on: true,
+                commands: bluetooth_commands(true),
+            });
+        }
+    } else if s.wifi && interfaces_up == 0 {
+        // Stored on but nothing came up: one explicit re-assert
+        // of the radio, rather than toggling the preference off.
+        steps.push(RadioRecoveryStep {
+            apply_id: "network.wifi_radio",
+            label: "Wi-Fi",
+            desired_on: true,
+            commands: wifi_commands(true),
+        });
+    }
+    steps
+}
+
+#[cfg(test)]
+mod quick_suite_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_quick_state_diff_announces_changes() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.do_not_disturb = true;
+        after.volume_pct = before.volume_pct.saturating_add(10).min(100);
+        if after.volume_pct == before.volume_pct {
+            after.volume_pct = before.volume_pct.saturating_sub(10);
+        }
+        let diff = quick_state_diff(&before, &after, 1);
+        assert_eq!(diff.turned_on, ["Do not disturb"]);
+        assert!(diff.turned_off.is_empty());
+        assert_eq!(diff.detail_changed, ["Mute"]);
+        assert_eq!(diff.announcement(), "Do not disturb on, Mute updated");
+        let none = quick_state_diff(&before, &before, 1);
+        assert!(none.is_empty());
+        assert_eq!(none.unchanged, 6);
+        assert_eq!(none.announcement(), "No quick settings changed");
+    }
+
+    #[test]
+    fn scope_radio_recovery_restores_only_stored_radios() {
+        let mut s = Settings::default();
+        s.airplane_mode = true;
+        s.wifi = true;
+        s.bluetooth_enabled = false;
+        let plan = radio_recovery_plan(&s, 0);
+        let ids: Vec<&str> = plan.iter().map(|p| p.apply_id).collect();
+        assert_eq!(ids, ["network.airplane_radio", "network.wifi_radio"]);
+        assert!(!plan[0].desired_on && plan[1].desired_on);
+        assert_eq!(plan[1].commands, wifi_commands(true));
+        // Bluetooth stored on is restored too, after Wi-Fi.
+        s.bluetooth_enabled = true;
+        assert_eq!(radio_recovery_plan(&s, 0).len(), 3);
+    }
+
+    #[test]
+    fn scope_radio_recovery_quiet_when_healthy() {
+        let mut s = Settings::default();
+        s.wifi = true;
+        assert!(radio_recovery_plan(&s, 2).is_empty());
+        // Stored on, no interface: single re-assert step.
+        let plan = radio_recovery_plan(&s, 0);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].label, "Wi-Fi");
+        // Wi-Fi stored off with no interface is not a fault.
+        s.wifi = false;
+        assert!(radio_recovery_plan(&s, 0).is_empty());
+    }
+}
