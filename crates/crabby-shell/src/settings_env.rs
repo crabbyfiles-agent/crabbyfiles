@@ -207,9 +207,17 @@ fn redact_credentials(text: &str) -> String {
             redacted.push_str("[redacted]");
             cursor = end;
         } else {
-            let segment_end = authority_start + seg_len;
-            redacted.push_str(&text[cursor..segment_end]);
-            cursor = segment_end;
+            // Advance only past this scheme delimiter, not to
+            // the segment end: a later authority may be glued
+            // to this one by a comma, backslash, semicolon,
+            // quote, or no separator at all, putting its
+            // scheme colon inside this segment and its slashes
+            // at the segment end. Rescanning from the authority
+            // start judges that later authority too, and still
+            // makes progress because the authority start is
+            // past the current scheme delimiter.
+            redacted.push_str(&text[cursor..authority_start]);
+            cursor = authority_start;
         }
     }
     redacted.push_str(&text[cursor..]);
@@ -3385,6 +3393,46 @@ mod bundle_hardening_tests {
             (
                 "https://example.com/path https://host.example?next=/home",
                 "https://example.com/path https://host.example?next=/home",
+            ),
+            // A benign first authority must not shield a later
+            // credential authority whatever separates them:
+            // comma, backslash, semicolon, quote, or nothing.
+            (
+                "https://example.com,https://user:hunter2secret@host.example",
+                "https://example.com,https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.com\\https://user:hunter2secret@host.example",
+                "https://example.com\\https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.com;https://user:hunter2secret@host.example",
+                "https://example.com;https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.com\"https://user:hunter2secret@host.example",
+                "https://example.com\"https://user:[redacted]@host.example",
+            ),
+            (
+                "https://example.comhttps://user:hunter2secret@host.example",
+                "https://example.comhttps://user:[redacted]@host.example",
+            ),
+            (
+                "https://user@first.example,https://two:secondsecret@second.example",
+                "https://user@first.example,https://two:[redacted]@second.example",
+            ),
+            (
+                "https://host.example:8443,https://user:hunter2secret@host.example",
+                "https://host.example:8443,https://user:[redacted]@host.example",
+            ),
+            // Benign glued authorities stay byte-exact.
+            (
+                "https://example.com,https://host.example/path",
+                "https://example.com,https://host.example/path",
+            ),
+            (
+                "https://user@first.example\\https://host.example:8443",
+                "https://user@first.example\\https://host.example:8443",
             ),
         ] {
             assert_eq!(bounded_render(input, 128), expected, "{input}");
