@@ -1997,3 +1997,313 @@ mod status_digest_planner_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Shell scope bundle: wake-schedule planners over status snapshots.
+// Pure and planning-only: no proc reads, no file I/O, no pid values
+// retained or echoed. The history scan cap bounds iteration itself
+// (`take`), and all epoch arithmetic saturates.
+// ---------------------------------------------------------------------
+
+/// Wake-schedule planners for session-services snapshots.
+pub mod wake_planners {
+    use super::{SessionServicesState, SessionServicesStatus};
+
+    /// Most snapshots examined by one wake-history digest.
+    /// The cap bounds iteration: snapshots past it are
+    /// counted as omitted from the slice length (O(1)) and
+    /// never scanned.
+    pub const MAX_WAKE_HISTORY_SCAN: usize = 128;
+
+    /// Where one snapshot's next wake stands at a reader's
+    /// clock. Judged from `updated_epoch_secs` plus the
+    /// recorded delay; this is schedule arithmetic on the
+    /// snapshot, not liveness proof about the writer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WakeStanding {
+        /// Finished run: no wake is owed, whatever delay a
+        /// forged snapshot carries.
+        Terminal,
+        /// Non-terminal run with no recorded next wake.
+        NoWakeRecorded,
+        /// Wake epoch is still ahead of the reader's clock.
+        Scheduled { wake_epoch_secs: i64, in_secs: u64 },
+        /// Wake epoch is exactly the reader's clock.
+        Due { wake_epoch_secs: i64 },
+        /// Wake epoch is behind the reader's clock: the
+        /// loop is late publishing its next tick (or gone;
+        /// freshness judgement stays with the caller).
+        Overdue {
+            wake_epoch_secs: i64,
+            overdue_secs: u64,
+        },
+        /// A negative delay: a snapshot `parse` would
+        /// refuse. Judged malformed, never scheduled.
+        MalformedDelay,
+    }
+
+    impl WakeStanding {
+        /// The display token for this standing.
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                WakeStanding::Terminal => "terminal",
+                WakeStanding::NoWakeRecorded => "no-wake-recorded",
+                WakeStanding::Scheduled { .. } => "scheduled",
+                WakeStanding::Due { .. } => "due",
+                WakeStanding::Overdue { .. } => "overdue",
+                WakeStanding::MalformedDelay => "malformed-delay",
+            }
+        }
+
+        /// Whether a surface should flag this standing.
+        pub fn needs_attention(&self) -> bool {
+            matches!(
+                self,
+                WakeStanding::Overdue { .. } | WakeStanding::MalformedDelay
+            )
+        }
+    }
+
+    /// Judge one snapshot's wake standing at
+    /// `now_epoch_secs`. Epoch addition and differences
+    /// saturate at the `i64` bounds, so extreme stamps or
+    /// delays cannot overflow or panic.
+    pub fn plan_wake_standing(status: &SessionServicesStatus, now_epoch_secs: i64) -> WakeStanding {
+        if status.state == SessionServicesState::Finished {
+            return WakeStanding::Terminal;
+        }
+        let Some(delay) = status.next_wake_delay_secs else {
+            return WakeStanding::NoWakeRecorded;
+        };
+        if delay < 0 {
+            return WakeStanding::MalformedDelay;
+        }
+        let wake_epoch_secs = status.updated_epoch_secs.saturating_add(delay);
+        match wake_epoch_secs.cmp(&now_epoch_secs) {
+            std::cmp::Ordering::Greater => WakeStanding::Scheduled {
+                wake_epoch_secs,
+                in_secs: wake_epoch_secs.saturating_sub(now_epoch_secs).max(0) as u64,
+            },
+            std::cmp::Ordering::Equal => WakeStanding::Due { wake_epoch_secs },
+            std::cmp::Ordering::Less => WakeStanding::Overdue {
+                wake_epoch_secs,
+                overdue_secs: now_epoch_secs.saturating_sub(wake_epoch_secs).max(0) as u64,
+            },
+        }
+    }
+
+    /// Counts-only wake digest over a snapshot history.
+    /// Contains no pid or text: safe to log verbatim.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct WakeHistoryDigest {
+        /// Snapshots examined (at most
+        /// [`MAX_WAKE_HISTORY_SCAN`], from the front).
+        pub scanned: usize,
+        /// Snapshots past the scan cap, never examined.
+        pub omitted: usize,
+        pub terminal: usize,
+        pub no_wake_recorded: usize,
+        pub scheduled: usize,
+        pub due: usize,
+        pub overdue: usize,
+        pub malformed_delay: usize,
+        /// Largest overdue amount among scanned snapshots,
+        /// saturating; 0 when none is overdue.
+        pub max_overdue_secs: u64,
+        /// True when any snapshot was omitted.
+        pub truncated: bool,
+    }
+
+    impl WakeHistoryDigest {
+        /// Anything a human should look at.
+        pub fn needs_attention(&self) -> bool {
+            self.overdue > 0 || self.malformed_delay > 0 || self.truncated
+        }
+
+        /// One counts-only line; no pid value is printed.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "session-services-wake scanned={} omitted={} terminal={} \
+                 no-wake={} scheduled={} due={} overdue={} \
+                 malformed-delay={} max-overdue-secs={} truncated={}",
+                self.scanned,
+                self.omitted,
+                self.terminal,
+                self.no_wake_recorded,
+                self.scheduled,
+                self.due,
+                self.overdue,
+                self.malformed_delay,
+                self.max_overdue_secs,
+                u8::from(self.truncated),
+            )
+        }
+    }
+
+    /// Digest wake standings over a history in one bounded
+    /// pass: iteration stops at [`MAX_WAKE_HISTORY_SCAN`]
+    /// (`take`), and the omitted tail is counted from the
+    /// slice length in O(1).
+    pub fn digest_wake_history(
+        history: &[SessionServicesStatus],
+        now_epoch_secs: i64,
+    ) -> WakeHistoryDigest {
+        let mut digest = WakeHistoryDigest {
+            omitted: history.len().saturating_sub(MAX_WAKE_HISTORY_SCAN),
+            ..WakeHistoryDigest::default()
+        };
+        digest.truncated = digest.omitted > 0;
+        for status in history.iter().take(MAX_WAKE_HISTORY_SCAN) {
+            digest.scanned = digest.scanned.saturating_add(1);
+            match plan_wake_standing(status, now_epoch_secs) {
+                WakeStanding::Terminal => digest.terminal = digest.terminal.saturating_add(1),
+                WakeStanding::NoWakeRecorded => {
+                    digest.no_wake_recorded = digest.no_wake_recorded.saturating_add(1)
+                }
+                WakeStanding::Scheduled { .. } => {
+                    digest.scheduled = digest.scheduled.saturating_add(1)
+                }
+                WakeStanding::Due { .. } => digest.due = digest.due.saturating_add(1),
+                WakeStanding::Overdue { overdue_secs, .. } => {
+                    digest.overdue = digest.overdue.saturating_add(1);
+                    digest.max_overdue_secs = digest.max_overdue_secs.max(overdue_secs);
+                }
+                WakeStanding::MalformedDelay => {
+                    digest.malformed_delay = digest.malformed_delay.saturating_add(1)
+                }
+            }
+        }
+        digest
+    }
+}
+
+#[cfg(test)]
+mod wake_planner_tests {
+    use super::wake_planners::*;
+    use super::*;
+
+    fn snapshot(
+        state: SessionServicesState,
+        updated: i64,
+        delay: Option<i64>,
+    ) -> SessionServicesStatus {
+        SessionServicesStatus {
+            state,
+            started_epoch_secs: updated,
+            updated_epoch_secs: updated,
+            ticks: 1,
+            executed: 0,
+            refusals: 0,
+            failures: 0,
+            family_blocks: 0,
+            family_gate_publishes: 0,
+            family_gate_errors: 0,
+            audit_errors: 0,
+            status_errors: 0,
+            next_wake_delay_secs: delay,
+            dry_run: false,
+            family_child_configured: false,
+            writer_pid: Some(4242),
+        }
+    }
+
+    #[test]
+    fn wake_standing_judges_schedule_boundaries() {
+        let running = snapshot(SessionServicesState::Running, 1_000, Some(60));
+        assert_eq!(
+            plan_wake_standing(&running, 1_030),
+            WakeStanding::Scheduled {
+                wake_epoch_secs: 1_060,
+                in_secs: 30
+            }
+        );
+        assert_eq!(
+            plan_wake_standing(&running, 1_060),
+            WakeStanding::Due {
+                wake_epoch_secs: 1_060
+            }
+        );
+        let overdue = plan_wake_standing(&running, 1_100);
+        assert_eq!(
+            overdue,
+            WakeStanding::Overdue {
+                wake_epoch_secs: 1_060,
+                overdue_secs: 40
+            }
+        );
+        assert!(overdue.needs_attention());
+        assert_eq!(overdue.as_str(), "overdue");
+
+        // Finished is terminal even with a forged delay, a
+        // missing delay is its own standing, and a negative
+        // delay fails closed as malformed.
+        assert_eq!(
+            plan_wake_standing(
+                &snapshot(SessionServicesState::Finished, 1_000, Some(60)),
+                9_999
+            ),
+            WakeStanding::Terminal
+        );
+        assert_eq!(
+            plan_wake_standing(&snapshot(SessionServicesState::Running, 1_000, None), 1_000),
+            WakeStanding::NoWakeRecorded
+        );
+        assert_eq!(
+            plan_wake_standing(
+                &snapshot(SessionServicesState::Running, 1_000, Some(-5)),
+                1_000
+            ),
+            WakeStanding::MalformedDelay
+        );
+    }
+
+    #[test]
+    fn wake_standing_saturates_at_epoch_extremes() {
+        let far_future = snapshot(SessionServicesState::Running, i64::MAX, Some(i64::MAX));
+        assert_eq!(
+            plan_wake_standing(&far_future, i64::MIN),
+            WakeStanding::Scheduled {
+                wake_epoch_secs: i64::MAX,
+                in_secs: i64::MAX as u64
+            }
+        );
+        let far_past = snapshot(SessionServicesState::Running, i64::MIN, Some(0));
+        assert_eq!(
+            plan_wake_standing(&far_past, i64::MAX),
+            WakeStanding::Overdue {
+                wake_epoch_secs: i64::MIN,
+                overdue_secs: i64::MAX as u64
+            }
+        );
+    }
+
+    #[test]
+    fn wake_history_caps_iteration_and_counts_omitted() {
+        let mut history: Vec<SessionServicesStatus> = (0..100_000)
+            .map(|_| snapshot(SessionServicesState::Running, 1_000, Some(60)))
+            .collect();
+        history.push(snapshot(SessionServicesState::Finished, 1_000, None));
+        let digest = digest_wake_history(&history, 1_100);
+        assert_eq!(digest.scanned, MAX_WAKE_HISTORY_SCAN);
+        assert_eq!(digest.omitted, 100_001 - MAX_WAKE_HISTORY_SCAN);
+        assert_eq!(digest.overdue, MAX_WAKE_HISTORY_SCAN);
+        assert_eq!(digest.terminal, 0);
+        assert_eq!(digest.max_overdue_secs, 40);
+        assert!(digest.truncated);
+        assert!(digest.needs_attention());
+        // Counts only: the writer pid never appears.
+        assert!(!digest.summary_line().contains("4242"));
+
+        let benign = vec![
+            snapshot(SessionServicesState::Running, 1_000, Some(60)),
+            snapshot(SessionServicesState::Finished, 1_000, None),
+            snapshot(SessionServicesState::Starting, 1_000, None),
+        ];
+        let digest = digest_wake_history(&benign, 1_030);
+        assert_eq!(digest.scanned, 3);
+        assert_eq!(digest.scheduled, 1);
+        assert_eq!(digest.terminal, 1);
+        assert_eq!(digest.no_wake_recorded, 1);
+        assert!(!digest.needs_attention());
+    }
+}

@@ -2126,3 +2126,250 @@ mod batch_digest_planner_tests {
             .all(|line| line.len() < 120 && !line.contains('\u{1b}')));
     }
 }
+
+// ---------------------------------------------------------------------
+// Shell scope bundle: idle readiness + bounded request-window planners.
+// Pure and planning-only: nothing here executes an actuator, reads the
+// environment, or echoes caller-supplied session/display text. Every
+// scan cap bounds iteration itself (`take`), never just the output.
+// ---------------------------------------------------------------------
+
+/// Readiness and request-window planners for idle actuators.
+pub mod readiness_planners {
+    use super::{plan, plan_batch, ActuatorOptions, BatchPlan, IdleAction, SessionKind};
+
+    /// Most requests examined by one request-window plan. The
+    /// cap bounds iteration: requests past it are counted as
+    /// omitted from the slice length (O(1)) and never scanned.
+    pub const MAX_REQUEST_WINDOW: usize = 64;
+
+    const ACTIONS: [IdleAction; 4] = [
+        IdleAction::DisplayOff,
+        IdleAction::Lock,
+        IdleAction::SleepRequest,
+        IdleAction::HibernateRequest,
+    ];
+
+    /// Which idle actions could be planned for a session right
+    /// now, judged by actually running the pure planner for
+    /// each of the four actions (a fixed, bounded set) and
+    /// discarding the plans. Counts/flags only: no session id
+    /// or display name is retained or echoed, so a hostile
+    /// option value cannot leak through this digest.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SessionReadiness {
+        pub display_off_ready: bool,
+        pub lock_ready: bool,
+        pub sleep_ready: bool,
+        pub hibernate_ready: bool,
+        /// Actions (of four) the planner accepted.
+        pub ready_count: usize,
+        /// Actions (of four) the planner refused.
+        pub refused_count: usize,
+        /// A suspend-class action is ready while locking is
+        /// not: the fail-closed shape a surface should flag
+        /// before offering any sleep control.
+        pub suspend_without_lock_readiness: bool,
+    }
+
+    impl SessionReadiness {
+        /// Anything a human should look at before wiring
+        /// idle controls for this session.
+        pub fn needs_attention(&self) -> bool {
+            self.suspend_without_lock_readiness || self.ready_count == 0
+        }
+
+        /// One counts/flags-only line; echoes no input text.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "idle-readiness ready={} refused={} display={} lock={} \
+                 sleep={} hibernate={} suspend-without-lock={}",
+                self.ready_count,
+                self.refused_count,
+                u8::from(self.display_off_ready),
+                u8::from(self.lock_ready),
+                u8::from(self.sleep_ready),
+                u8::from(self.hibernate_ready),
+                u8::from(self.suspend_without_lock_readiness),
+            )
+        }
+    }
+
+    /// Judge session readiness. Planning validates option
+    /// lengths before scanning their characters, so oversize
+    /// or unicode-hostile session/display values refuse
+    /// cheaply and are never echoed.
+    pub fn plan_session_readiness(
+        session: SessionKind,
+        opts: &ActuatorOptions,
+    ) -> SessionReadiness {
+        let mut readiness = SessionReadiness::default();
+        for action in ACTIONS {
+            let ready = plan(action, session, opts).is_ok();
+            match action {
+                IdleAction::DisplayOff => readiness.display_off_ready = ready,
+                IdleAction::Lock => readiness.lock_ready = ready,
+                IdleAction::SleepRequest => readiness.sleep_ready = ready,
+                IdleAction::HibernateRequest => readiness.hibernate_ready = ready,
+            }
+            if ready {
+                readiness.ready_count = readiness.ready_count.saturating_add(1);
+            } else {
+                readiness.refused_count = readiness.refused_count.saturating_add(1);
+            }
+        }
+        readiness.suspend_without_lock_readiness =
+            (readiness.sleep_ready || readiness.hibernate_ready) && !readiness.lock_ready;
+        readiness
+    }
+
+    /// A batch planned from a bounded prefix of a request
+    /// queue, plus honest accounting of what the cap cut.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct RequestWindowPlan {
+        /// Requests actually examined (at most
+        /// [`MAX_REQUEST_WINDOW`], and at most the caller's
+        /// `max_requests`).
+        pub scanned: usize,
+        /// Requests past the window, never examined.
+        pub omitted: usize,
+        /// Duplicate requests inside the scanned window.
+        pub duplicates_in_window: usize,
+        /// Distinct actions inside the scanned window (0..=4).
+        pub distinct_in_window: usize,
+        /// True when any request was omitted.
+        pub truncated: bool,
+        /// The batch planned from the scanned window only,
+        /// under the module's usual coalescing rules.
+        pub batch: BatchPlan,
+    }
+
+    /// Plan a batch from at most `max_requests` requests,
+    /// clamped to [`MAX_REQUEST_WINDOW`]. Iteration stops at
+    /// the cap (`take`): a flooded queue costs cap-sized
+    /// work, the omitted tail is counted from the slice
+    /// length in O(1), and duplicate/distinct accounting
+    /// uses fixed per-action counters, never a rescan.
+    /// `max_requests == 0` scans nothing and plans an empty
+    /// batch (fail closed, never "unbounded").
+    pub fn plan_request_window(
+        requests: &[IdleAction],
+        session: SessionKind,
+        opts: &ActuatorOptions,
+        max_requests: usize,
+    ) -> RequestWindowPlan {
+        let cap = max_requests.min(MAX_REQUEST_WINDOW);
+        let mut seen = [0usize; 4];
+        let mut scanned = 0usize;
+        for request in requests.iter().take(cap) {
+            scanned = scanned.saturating_add(1);
+            let slot = match request {
+                IdleAction::DisplayOff => 0,
+                IdleAction::Lock => 1,
+                IdleAction::SleepRequest => 2,
+                IdleAction::HibernateRequest => 3,
+            };
+            seen[slot] = seen[slot].saturating_add(1);
+        }
+        let omitted = requests.len().saturating_sub(scanned);
+        RequestWindowPlan {
+            scanned,
+            omitted,
+            duplicates_in_window: seen
+                .iter()
+                .map(|count| count.saturating_sub(1))
+                .fold(0usize, usize::saturating_add),
+            distinct_in_window: seen.iter().filter(|count| **count > 0).count(),
+            truncated: omitted > 0,
+            // `scanned <= requests.len()` by construction, so
+            // this slice is always in bounds.
+            batch: plan_batch(&requests[..scanned], session, opts),
+        }
+    }
+}
+
+#[cfg(test)]
+mod readiness_planner_tests {
+    use super::readiness_planners::*;
+    use super::*;
+
+    #[test]
+    fn readiness_judges_each_session_kind() {
+        let opts = ActuatorOptions {
+            hibernate_available: true,
+            session_id: Some("c1".into()),
+            display: Some(":0".into()),
+        };
+        let x11 = plan_session_readiness(SessionKind::X11, &opts);
+        assert_eq!(x11.ready_count, 4);
+        assert_eq!(x11.refused_count, 0);
+        assert!(!x11.needs_attention());
+
+        let wayland = plan_session_readiness(SessionKind::Wayland, &ActuatorOptions::default());
+        assert!(!wayland.display_off_ready);
+        assert!(wayland.lock_ready && wayland.sleep_ready);
+        assert!(!wayland.hibernate_ready);
+        assert_eq!(wayland.ready_count, 2);
+
+        // Unknown session, no session id: lock refused while
+        // sleep stays plannable, so the fail-closed flag sets.
+        let unknown = plan_session_readiness(SessionKind::Unknown, &ActuatorOptions::default());
+        assert!(!unknown.lock_ready && unknown.sleep_ready);
+        assert!(unknown.suspend_without_lock_readiness);
+        assert!(unknown.needs_attention());
+    }
+
+    #[test]
+    fn readiness_never_echoes_hostile_options() {
+        let marker = "hostile-marker-9c1e";
+        let opts = ActuatorOptions {
+            hibernate_available: false,
+            session_id: Some(format!("-{marker}\u{202e}{}", "x".repeat(10_000))),
+            display: Some(format!("{marker}\u{1b}[31m{}", "y".repeat(10_000))),
+        };
+        let readiness = plan_session_readiness(SessionKind::X11, &opts);
+        assert!(!readiness.lock_ready);
+        assert!(!readiness.display_off_ready);
+        assert!(!readiness.summary_line().contains(marker));
+        assert!(!format!("{readiness:?}").contains(marker));
+        assert!(readiness.summary_line().len() < 160);
+    }
+
+    #[test]
+    fn request_window_caps_iteration_and_counts_omitted() {
+        let requests = vec![IdleAction::SleepRequest; 100_000];
+        let window = plan_request_window(
+            &requests,
+            SessionKind::X11,
+            &ActuatorOptions::default(),
+            usize::MAX,
+        );
+        assert_eq!(window.scanned, MAX_REQUEST_WINDOW);
+        assert_eq!(window.omitted, 100_000 - MAX_REQUEST_WINDOW);
+        assert_eq!(window.duplicates_in_window, MAX_REQUEST_WINDOW - 1);
+        assert_eq!(window.distinct_in_window, 1);
+        assert!(window.truncated);
+        assert_eq!(window.batch.plans.len(), 1);
+
+        // Zero budget scans and plans nothing (fail closed).
+        let none = plan_request_window(&requests, SessionKind::X11, &ActuatorOptions::default(), 0);
+        assert_eq!(none.scanned, 0);
+        assert_eq!(none.omitted, 100_000);
+        assert!(none.batch.plans.is_empty());
+
+        // Benign mixed window: lock precedes sleep in the batch.
+        let mixed = [
+            IdleAction::SleepRequest,
+            IdleAction::Lock,
+            IdleAction::Lock,
+            IdleAction::DisplayOff,
+        ];
+        let window = plan_request_window(&mixed, SessionKind::X11, &ActuatorOptions::default(), 16);
+        assert_eq!(window.scanned, 4);
+        assert_eq!(window.omitted, 0);
+        assert_eq!(window.duplicates_in_window, 1);
+        assert_eq!(window.distinct_in_window, 3);
+        let actions: Vec<IdleAction> = window.batch.plans.iter().map(|p| p.action).collect();
+        assert_eq!(actions, vec![IdleAction::Lock, IdleAction::SleepRequest]);
+    }
+}
