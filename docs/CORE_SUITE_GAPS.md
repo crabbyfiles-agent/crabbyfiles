@@ -8,6 +8,49 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/TIFF + SVG embedded-metadata editing (2027-01-02, chief lane)
+
+- Closed: standalone TIFF and SVG files had no editable
+  metadata — `read_tags`/`edit_tags`/`strip_metadata`
+  returned Unsupported for classic TIFF (`II*\0`/`MM\0*`)
+  and SVG, and preview showed TIFF dimensions only and no
+  SVG fields, while JPEG EXIF (the same TIFF graph) was
+  editable. Core `properties` now reads/edits/batch-edits/
+  strips TIFF Title (`ImageDescription` + `XPTitle` sync),
+  Artist (315 + `XPAuthor`), Comment (`XPComment`,
+  `UserComment` read fallback) and Year (`DateTimeOriginal`
+  + `DateTime` sync) through the existing dispatch, reusing
+  the EXIF graph parser/rebuilder with standalone caps:
+  multi-page IFD chains, Exif/GPS/Interop sub-IFDs, unknown
+  entries and strip/tile blobs are preserved byte-exact and
+  relocated (SHORT strip offsets promote to LONG past
+  64 KiB), and stripped Exif/GPS IFDs are pruned so their
+  bytes leave the file. SVG Title/Comment map to
+  `<title>`/`<desc>` with Dublin Core `dc:title`/
+  `dc:description` kept in sync, Artist/Year to
+  `dc:creator`/`dc:date` (element or RDF attribute form,
+  created in a new/existing `metadata` RDF block when
+  absent), edited as span replacements so drawing bytes are
+  untouched. Preview `tiff_metadata` surfaces dimensions +
+  Make/Model/Software + tags and `svg_metadata` root
+  width/height/viewBox + tags, both wired into
+  `metadata_from_bytes`. VM tests only.
+- Still open: TIFF Album/Track/Genre/Composer and SVG
+  Album/Track/Genre/Composer refuse by name (no equivalent);
+  BigTIFF, MakerNote, FreeOffsets, unknown TIFF field
+  types, cyclic/shared IFDs and partially overlapping
+  directory/value/strip regions refuse rewrites by name;
+  bytes no TIFF IFD references (free space, trailers) are
+  not carried into a rewrite; TIFF ICC profile is kept on
+  all-tags strip (XMP/IPTC/Photoshop packets are removed);
+  SVG over 64 MiB, UTF-16 or declared non-UTF-8 encodings,
+  DOCTYPE entity declarations, duplicate title/desc/Dublin
+  Core targets and nested markup inside a field refuse
+  rewrites by name (reads take the first duplicate); SVG
+  preview fields need the whole document inside the 4 MiB
+  preview head; no real producer corpus (scanner/camera/
+  Photoshop TIFF, Inkscape/Illustrator/Figma SVG), Windows
+  Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
 ## Files/AIFF-AIFC + AVI embedded-metadata editing (2027-01-01, chief lane)
 
 - Closed: AIFF/AIFC and AVI files had no editable metadata —

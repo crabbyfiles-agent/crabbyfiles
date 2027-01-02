@@ -92,6 +92,12 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
     if data.starts_with(b"%PDF-") {
         return Some(parse_pdf(data));
     }
+    if let Some(m) = tiff_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = svg_metadata(data) {
+        return Some(m);
+    }
     if let Some(m) = image_metadata(data) {
         // JPEG already returned above with EXIF; this covers PNG/GIF/
         // BMP/WebP/Netpbm dimensions for the details pane.
@@ -2143,6 +2149,52 @@ pub fn avi_metadata(data: &[u8]) -> Option<Metadata> {
     }
     walk(data, 12, data.len(), 0, &mut meta);
     push_tag_fields(&mut meta, &crate::properties::avi_tag_fields(data));
+    Some(meta)
+}
+
+/// Standalone TIFF summary: dimensions (from the same IFD0
+/// walk as `image_metadata`), Make/Model/Software, and the
+/// editable tag fields, from the lenient scan Properties
+/// uses. BigTIFF is not claimed here.
+pub fn tiff_metadata(data: &[u8]) -> Option<Metadata> {
+    if !(data.starts_with(b"II*\0") || data.starts_with(b"MM\0*")) {
+        return None;
+    }
+    let mut meta = Metadata::new("TIFF image");
+    if let Some(dims) = image_metadata(data) {
+        for (label, value) in dims.fields {
+            meta.push(&label, value);
+        }
+    }
+    for (label, value) in crate::properties::tiff_device_fields(data) {
+        meta.push(label, value);
+    }
+    push_tag_fields(&mut meta, &crate::properties::tiff_tag_fields(data));
+    Some(meta)
+}
+
+/// SVG summary: root width/height/viewBox plus the editable
+/// title/description/Dublin Core fields, from the same
+/// bounded parse Properties uses. A document that does not
+/// parse as SVG (or declares entities / a non-UTF-8
+/// encoding) shows nothing here rather than guessed fields.
+pub fn svg_metadata(data: &[u8]) -> Option<Metadata> {
+    let attrs = crate::properties::svg_root_attrs(data)?;
+    let fields = crate::properties::svg_tag_fields(data);
+    let mut meta = Metadata::new("SVG image");
+    let get = |name: &str| {
+        attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    if let (Some(w), Some(h)) = (get("width"), get("height")) {
+        meta.push("Dimensions", format!("{w} × {h}"));
+    }
+    if let Some(view_box) = get("viewBox") {
+        meta.push("View box", view_box);
+    }
+    push_tag_fields(&mut meta, &fields);
     Some(meta)
 }
 
