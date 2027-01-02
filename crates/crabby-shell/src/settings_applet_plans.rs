@@ -731,14 +731,66 @@ fn decode_judgement(text: &str) -> String {
     // `require-password&ast;true`) keep their prose
     // judgement, and benign bearers stay exact.
     fn credential_position(out: &str) -> bool {
-        let before: String = out
-            .chars()
-            .rev()
-            .take(128)
-            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .collect::<String>()
-            .chars()
-            .rev()
+        // Folded key/marker immediately before the encoded
+        // separator, however spelled: joiner/Unicode-space
+        // split (`pass<ZWSP>word`, `bea<NBSP>rer`), leet
+        // (`pa$$word`, `p@ssword`), accented, or already
+        // followed by a separator run from a chained encoded
+        // separator (`password&ast;&ast;`, `password&lpar;&rpar;`)
+        // all judge as the key/marker they spell, so a
+        // chained encoding cannot launder the value.
+        let tail: Vec<char> = out.chars().rev().take(192).collect();
+        let mut start = 0;
+        while start < tail.len()
+            && (tail[start] == JOINER_SENTINEL
+                || is_joiner_char(tail[start])
+                || matches!(
+                    tail[start],
+                    '~' | '*'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '+'
+                        | '#'
+                        | '|'
+                        | '\\'
+                        | '&'
+                        | '%'
+                        | '\''
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '?'
+                        | '/'
+                        | '^'
+                        | '`'
+                ))
+        {
+            start += 1;
+        }
+        let mut token: Vec<char> = Vec::new();
+        for c in &tail[start..] {
+            if c.is_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '@' | '$' | '!')
+                || *c == JOINER_SENTINEL
+                || is_joiner_char(*c)
+            {
+                token.push(*c);
+            } else {
+                break;
+            }
+        }
+        token.reverse();
+        let before: String = token
+            .into_iter()
+            .filter(|c| *c != JOINER_SENTINEL && !is_joiner_char(*c))
             .collect();
         !before.is_empty()
             && (credential_key(&before)
@@ -803,15 +855,7 @@ fn decode_judgement(text: &str) -> String {
                 }
                 // Malformed escape after a credential key
                 // fails closed as a separator.
-                let before: String = out
-                    .chars()
-                    .rev()
-                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                if credential_key(&before) {
+                if credential_position(&out) {
                     out.push('~');
                 } else {
                     out.push('%');
@@ -819,8 +863,13 @@ fn decode_judgement(text: &str) -> String {
                 i += 1;
                 continue;
             }
-            // Numeric / named entity.
-            if c == '&' {
+            // Numeric / named entity. An encoded ampersand
+            // sentinel from a prior pass (`password&amp;ast;`)
+            // still introduces the entity it spells, so a
+            // double-encoded separator judges like its
+            // literal twin instead of shielding the value.
+            if c == '&' || c == '\u{f0026}' {
+                let amp_len = c.len_utf8();
                 // Bounded entity scan: an unbounded `find`
                 // over a `&` flood is quadratic.
                 let semi = rest
@@ -829,7 +878,7 @@ fn decode_judgement(text: &str) -> String {
                     .find(|(_, ch)| *ch == ';')
                     .map(|(pos, _)| pos);
                 if let Some(semi) = semi {
-                    let entity = &rest[1..semi];
+                    let entity = &rest[amp_len..semi];
                     let decoded = if let Some(hex) = entity
                         .strip_prefix("#x")
                         .or_else(|| entity.strip_prefix("#X"))
@@ -881,27 +930,15 @@ fn decode_judgement(text: &str) -> String {
                         || (!entity.is_empty()
                             && entity.chars().all(|ch| ch.is_ascii_alphanumeric()))
                     {
-                        let before: String = out
-                            .chars()
-                            .rev()
-                            .take_while(|ch| {
-                                ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
-                            })
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect();
-                        if credential_key(&before)
-                            || matches!(folded_word(&before).as_str(), "bearer" | "basic")
-                        {
+                        if credential_position(&out) {
                             out.push('~');
                             i += semi + 1;
                             continue;
                         }
                     }
                 }
-                out.push('&');
-                i += 1;
+                out.push(c);
+                i += amp_len;
                 continue;
             }
             // Backslash u/x escape.
@@ -961,7 +998,18 @@ fn decode_judgement(text: &str) -> String {
         }
         out
     }
-    decode_pass(&decode_pass(&decode_pass(&decode_pass(text))))
+    // Chained encodings decode level by level
+    // (`password&amp;amp;ast;hunter`); bounded passes over
+    // bounded input stay linear, and a stable pass ends it.
+    let mut current = text.to_string();
+    for _ in 0..16 {
+        let next = decode_pass(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
 }
 
 /// Redact credential material in an echo string: credential
@@ -1200,18 +1248,25 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
         // p@ssword / pa$$word judge as the key itself, so
         // a @/$ split only counts when the whole token is
         // not itself a credential key.
-        let at_key_end = first.char_indices().find_map(|(pos, c)| {
-            (pos > 0
-                && pos + c.len_utf8() < first.len()
-                && matches!(
-                    c,
-                    '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+'
-                )
-                && (credential_key(&first[..pos])
-                    || matches!(folded_word(&first[..pos]).as_str(), "bearer" | "basic"))
-                && !(matches!(c, '@' | '$') && credential_key(first)))
-            .then_some(pos)
-        });
+        // Bounded prefix scan: rejudging every prefix of a
+        // separator flood (`@` repeated) is quadratic, and a
+        // credential key/marker prefix is short; separators
+        // past the bound cannot complete a key judgement.
+        let at_key_end = first
+            .char_indices()
+            .take_while(|(pos, _)| *pos <= 1024)
+            .find_map(|(pos, c)| {
+                (pos > 0
+                    && pos + c.len_utf8() < first.len()
+                    && matches!(
+                        c,
+                        '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+' | '*'
+                    )
+                    && (credential_key(&first[..pos])
+                        || matches!(folded_word(&first[..pos]).as_str(), "bearer" | "basic"))
+                    && !(matches!(c, '@' | '$') && credential_key(first)))
+                .then_some(pos)
+            });
         // Split-word key (api key, seed phrase, pass word,
         // seed\phrase): join one following word across a
         // space or backslash gap when the joined form is a
@@ -1236,7 +1291,18 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
                     .len();
             if gap_len > 0 && first_end + gap_len < rest.len() {
                 let next = &rest[first_end + gap_len..];
-                let next_end = word_end(next);
+                // Only the segment before a glued separator
+                // can complete the split key/marker; the rest
+                // is its glued value (`bea<ZWSP>rer~hunter`).
+                let next_end = word_end(next).min(
+                    next.find(|c: char| {
+                        matches!(
+                            c,
+                            '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+' | '*'
+                        )
+                    })
+                    .unwrap_or(usize::MAX),
+                );
                 let next_word = &next[..next_end];
                 let joined = format!("{}{}", folded_word(first), folded_word(next_word));
                 // A marker/key split by joiner material
@@ -1284,6 +1350,7 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
                                     | '!'
                                     | '&'
                                     | '%'
+                                    | '*'
                             )
                     })
                     .len();
@@ -1295,7 +1362,7 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
                     (is_encoded_sentinel(c) && c != JOINER_SENTINEL)
                         || matches!(
                             c,
-                            '+' | '|' | '#' | '@' | '~' | '\\' | '$' | '!' | '&' | '%'
+                            '+' | '|' | '#' | '@' | '~' | '\\' | '$' | '!' | '&' | '%' | '*'
                         )
                 });
             let value = &after_key[sep_len..];
@@ -5009,6 +5076,49 @@ mod hardening_tests {
             assert!(!contains_credential_material(benign), "{benign:?}");
         }
         // Pure joiner floods render bounded and linear.
+        // Folded credential position: double/chained encoded
+        // separators, two encoded separators, joiner-split,
+        // leet, and accented keys/markers fail closed however
+        // encoded, short and cap-straddling.
+        for shape in [
+            "password&amp;ast;hunter2zz".to_string(),
+            "password&#38;#42;hunter2zz".to_string(),
+            "password&amp;#42;hunter2zz".to_string(),
+            "bearer&amp;ast;hunter2zz".to_string(),
+            "password&ast;&ast;hunter2zz".to_string(),
+            "bearer&ast;&ast;hunter2zz".to_string(),
+            "password&lpar;&rpar;hunter2zz".to_string(),
+            "pass\u{200b}word&ast;hunter2zz".to_string(),
+            "pass\u{00a0}word&ast;hunter2zz".to_string(),
+            "bea\u{200b}rer&ast;hunter2zz".to_string(),
+            "pa$$word&ast;hunter2zz".to_string(),
+            "p@ssword&ast;hunter2zz".to_string(),
+            "p\u{00e4}ssword*hunter2zz".to_string(),
+            "passw\u{00f6}rd*hunter2zz".to_string(),
+            "p\u{00e4}ssword&ast;hunter2zz".to_string(),
+            format!("token&amp;sol;hunter2zz{}", "x".repeat(2000)),
+            format!("token&lpar;&rpar;hunter2zz{}", "x".repeat(2000)),
+            format!("bea{}rer&ast;hunter2zz{}", '\u{200b}', "x".repeat(2000)),
+        ] {
+            assert!(!bounded_echo(&shape).contains("hunter"), "{shape:.60}");
+            assert!(contains_credential_material(&shape), "{shape:.60}");
+        }
+        for benign in [
+            "passage&amp;ast;west",
+            "password&ast;&ast;policy",
+            "require-password&ast;&ast;true",
+            "passage*west",
+            "keyboard*layout",
+            "password*policy",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!contains_credential_material(benign), "{benign:?}");
+        }
+        // At-sign flood contains judgement stays linear at
+        // caller-max size and renders bounded.
+        let at_flood = "@".repeat(4096);
+        assert!(!contains_credential_material(&at_flood));
+        assert!(bounded_echo(&"@".repeat(100_000)).len() < 128);
         for flood in ["\u{200b}".repeat(9000), "\t".repeat(9000)] {
             assert!(bounded_echo(&flood).len() < 128);
         }

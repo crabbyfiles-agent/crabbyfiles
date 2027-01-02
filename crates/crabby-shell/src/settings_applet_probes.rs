@@ -720,14 +720,66 @@ fn decode_encoded_joiners(text: &str) -> String {
     // `require-password&ast;true`) keep their prose
     // judgement, and benign bearers stay exact.
     fn credential_position(out: &str) -> bool {
-        let before: String = out
-            .chars()
-            .rev()
-            .take(128)
-            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .collect::<String>()
-            .chars()
-            .rev()
+        // Folded key/marker immediately before the encoded
+        // separator, however spelled: joiner/Unicode-space
+        // split (`pass<ZWSP>word`, `bea<NBSP>rer`), leet
+        // (`pa$$word`, `p@ssword`), accented, or already
+        // followed by a separator run from a chained encoded
+        // separator (`password&ast;&ast;`, `password&lpar;&rpar;`)
+        // all judge as the key/marker they spell, so a
+        // chained encoding cannot launder the value.
+        let tail: Vec<char> = out.chars().rev().take(192).collect();
+        let mut start = 0;
+        while start < tail.len()
+            && (tail[start] == JOINER_SENTINEL
+                || is_joiner_char(tail[start])
+                || matches!(
+                    tail[start],
+                    '~' | '*'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '+'
+                        | '#'
+                        | '|'
+                        | '\\'
+                        | '&'
+                        | '%'
+                        | '\''
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '?'
+                        | '/'
+                        | '^'
+                        | '`'
+                ))
+        {
+            start += 1;
+        }
+        let mut token: Vec<char> = Vec::new();
+        for c in &tail[start..] {
+            if c.is_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '@' | '$' | '!')
+                || *c == JOINER_SENTINEL
+                || is_joiner_char(*c)
+            {
+                token.push(*c);
+            } else {
+                break;
+            }
+        }
+        token.reverse();
+        let before: String = token
+            .into_iter()
+            .filter(|c| *c != JOINER_SENTINEL && !is_joiner_char(*c))
             .collect();
         !before.is_empty() && (credential_key(&before) || cred_marker(&before))
     }
@@ -849,17 +901,7 @@ fn decode_encoded_joiners(text: &str) -> String {
                     }
                     // Unknown entity in credential position
                     // fails closed as an assignment separator.
-                    let before: String = out
-                        .chars()
-                        .rev()
-                        .take_while(|ch| {
-                            ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')
-                        })
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect();
-                    if credential_key(&before) || cred_marker(&before) {
+                    if credential_position(&out) {
                         out.push('~');
                         i += 1 + name.len() + 1;
                         changed = true;
@@ -885,7 +927,9 @@ fn decode_encoded_joiners(text: &str) -> String {
         (out, changed)
     }
     let mut current = text.to_string();
-    for _ in 0..3 {
+    // Chained encodings decode level by level; bounded
+    // passes over bounded input stay linear.
+    for _ in 0..16 {
         let (next, changed) = pass(&current);
         current = next;
         if !changed {
@@ -1343,14 +1387,14 @@ fn redact_credentials_window(original: &str, truncated: bool) -> String {
             && sep < chars.len()
             && matches!(
                 chars[sep].1,
-                '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '%' | '&' | '+'
+                '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '%' | '&' | '+' | '*'
             )
         {
             glued = true;
             while sep < chars.len()
                 && matches!(
                     chars[sep].1,
-                    '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '%' | '&' | '+'
+                    '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '%' | '&' | '+' | '*'
                 )
             {
                 sep += 1;
@@ -4950,6 +4994,48 @@ mod hardening_tests {
             assert!(!has_credential_material(benign), "{benign:?}");
         }
         for benign in ["keyboard\u{00a0}author", "password\u{00a0}policy"] {
+            assert!(!has_credential_material(benign), "{benign:?}");
+        }
+        // Folded credential position: double/chained encoded
+        // separators, two encoded separators, joiner-split,
+        // leet, and accented keys/markers fail closed however
+        // encoded, short and cap-straddling.
+        for shape in [
+            "password&amp;ast;hunter2zz".to_string(),
+            "password&#38;#42;hunter2zz".to_string(),
+            "password&amp;#42;hunter2zz".to_string(),
+            "bearer&amp;ast;hunter2zz".to_string(),
+            "password&ast;&ast;hunter2zz".to_string(),
+            "bearer&ast;&ast;hunter2zz".to_string(),
+            "password&lpar;&rpar;hunter2zz".to_string(),
+            "pass\u{200b}word&ast;hunter2zz".to_string(),
+            "pass\u{00a0}word&ast;hunter2zz".to_string(),
+            "bea\u{200b}rer&ast;hunter2zz".to_string(),
+            "pa$$word&ast;hunter2zz".to_string(),
+            "p@ssword&ast;hunter2zz".to_string(),
+            "p\u{00e4}ssword*hunter2zz".to_string(),
+            "passw\u{00f6}rd*hunter2zz".to_string(),
+            "p\u{00e4}ssword&ast;hunter2zz".to_string(),
+            format!("token&amp;sol;hunter2zz{}", "x".repeat(2000)),
+            format!("token&lpar;&rpar;hunter2zz{}", "x".repeat(2000)),
+            format!("bea{}rer&ast;hunter2zz{}", '\u{200b}', "x".repeat(2000)),
+        ] {
+            assert!(!bounded_echo(&shape).contains("hunter"), "{shape:.60}");
+            assert!(has_credential_material(&shape), "{shape:.60}");
+            assert!(
+                !format!("{:?}", voice(&shape)).contains("hunter"),
+                "{shape:.60}"
+            );
+        }
+        for benign in [
+            "passage&amp;ast;west",
+            "password&ast;&ast;policy",
+            "require-password&ast;&ast;true",
+            "passage*west",
+            "keyboard*layout",
+            "password*policy",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
             assert!(!has_credential_material(benign), "{benign:?}");
         }
         for flood in ["\u{200b}".repeat(9000), "\t".repeat(9000)] {

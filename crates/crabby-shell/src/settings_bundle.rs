@@ -1352,14 +1352,66 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
     // `require-password&ast;true`) keep their prose
     // judgement, and benign bearers stay exact.
     fn credential_position(out: &str) -> bool {
-        let before: String = out
-            .chars()
-            .rev()
-            .take(128)
-            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            .collect::<String>()
-            .chars()
-            .rev()
+        // Folded key/marker immediately before the encoded
+        // separator, however spelled: joiner/Unicode-space
+        // split (`pass<ZWSP>word`, `bea<NBSP>rer`), leet
+        // (`pa$$word`, `p@ssword`), accented, or already
+        // followed by a separator run from a chained encoded
+        // separator (`password&ast;&ast;`, `password&lpar;&rpar;`)
+        // all judge as the key/marker they spell, so a
+        // chained encoding cannot launder the value.
+        let tail: Vec<char> = out.chars().rev().take(192).collect();
+        let mut start = 0;
+        while start < tail.len()
+            && (tail[start] == JOINER_SENTINEL
+                || is_joiner_char(tail[start])
+                || matches!(
+                    tail[start],
+                    '~' | '*'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '+'
+                        | '#'
+                        | '|'
+                        | '\\'
+                        | '&'
+                        | '%'
+                        | '\''
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '?'
+                        | '/'
+                        | '^'
+                        | '`'
+                ))
+        {
+            start += 1;
+        }
+        let mut token: Vec<char> = Vec::new();
+        for c in &tail[start..] {
+            if c.is_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '@' | '$' | '!')
+                || *c == JOINER_SENTINEL
+                || is_joiner_char(*c)
+            {
+                token.push(*c);
+            } else {
+                break;
+            }
+        }
+        token.reverse();
+        let before: String = token
+            .into_iter()
+            .filter(|c| *c != JOINER_SENTINEL && !is_joiner_char(*c))
             .collect();
         !before.is_empty()
             && (credential_name(&before)
@@ -1410,6 +1462,20 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                         continue;
                     }
                 }
+                if !drop_malformed && credential_position(&out) {
+                    // Malformed escape in credential position
+                    // fails closed as a glued separator.
+                    let body = rest[1..]
+                        .chars()
+                        .take(2)
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    out.push('~');
+                    i += 1 + body;
+                    changed = true;
+                    continue;
+                }
                 if drop_malformed {
                     // Drop the marker and its malformed body:
                     // the escape is a joiner, not a shield.
@@ -1458,6 +1524,22 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                         continue;
                     }
                 }
+                if !drop_malformed && credential_position(&out) {
+                    let body_len = rest[2..]
+                        .chars()
+                        .take(16)
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    let mut skip = 2 + body_len;
+                    if rest[skip..].starts_with(';') {
+                        skip += 1;
+                    }
+                    out.push('~');
+                    i += skip;
+                    changed = true;
+                    continue;
+                }
                 if drop_malformed {
                     let body_len = rest[2..]
                         .chars()
@@ -1489,6 +1571,14 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                         changed = true;
                         continue;
                     }
+                    if !drop_malformed && credential_position(&out) {
+                        // Unknown entity in credential position
+                        // fails closed as a glued separator.
+                        out.push('~');
+                        i += 1 + name.len() + 1;
+                        changed = true;
+                        continue;
+                    }
                     if drop_malformed {
                         i += 1 + name.len() + 1;
                         changed = true;
@@ -1508,6 +1598,18 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                         changed = true;
                         continue;
                     }
+                }
+                if !drop_malformed && credential_position(&out) {
+                    let body = rest[2..]
+                        .chars()
+                        .take(width)
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    out.push('~');
+                    i += 2 + body;
+                    changed = true;
+                    continue;
                 }
                 if drop_malformed {
                     let body = rest[2..]
@@ -1537,7 +1639,9 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
         (out, changed)
     }
     let mut current = text.to_string();
-    for _ in 0..3 {
+    // Chained encodings decode level by level; bounded
+    // passes over bounded input stay linear.
+    for _ in 0..16 {
         let (next, changed) = pass(&current, drop_malformed);
         current = next;
         if !changed {
@@ -2284,7 +2388,7 @@ fn redact_detail(text: &str) -> String {
         let mut prev_sep_end = 0usize;
         let mut prev_component = "";
         for (i, c) in rest[..token_end].char_indices() {
-            if !matches!(c, '@' | '#' | '|' | '~' | '\\' | '$' | '!') {
+            if !matches!(c, '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '*') {
                 continue;
             }
             sep_count += 1;
@@ -2395,7 +2499,18 @@ fn redact_detail(text: &str) -> String {
                     break;
                 }
                 let next = &rest[cursor + gap_len..];
-                let next_end = word_end(next);
+                // Only the segment before a glued separator
+                // can complete the split key; the rest is its
+                // glued value (`bea<ZWSP>rer~hunter`).
+                let next_end = word_end(next).min(
+                    next.find(|c: char| {
+                        matches!(
+                            c,
+                            '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+' | '*'
+                        )
+                    })
+                    .unwrap_or(usize::MAX),
+                );
                 let next_folded = folded(&next[..next_end]);
                 let candidate = format!("{joined}{next_folded}");
                 if next_end == 0
@@ -2450,10 +2565,29 @@ fn redact_detail(text: &str) -> String {
         }
         if (is_key || marker) && key_end < rest.len() {
             let after_key = &rest[key_end..];
+            // Assignment, whitespace, or a glued separator
+            // run after a (possibly split) key/marker judges
+            // as the value joiner.
             let sep_len = after_key.len()
                 - after_key
                     .trim_start_matches(|c: char| {
-                        c.is_whitespace() || c == JOINER_SENTINEL || matches!(c, '=' | ':' | '+')
+                        c.is_whitespace()
+                            || c == JOINER_SENTINEL
+                            || matches!(
+                                c,
+                                '=' | ':'
+                                    | '+'
+                                    | '@'
+                                    | '#'
+                                    | '|'
+                                    | '~'
+                                    | '\\'
+                                    | '$'
+                                    | '!'
+                                    | '&'
+                                    | '%'
+                                    | '*'
+                            )
                     })
                     .len();
             let has_assignment_sep = after_key[..sep_len].chars().any(|c| matches!(c, '=' | ':'));
@@ -2606,13 +2740,57 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
             break;
         };
         let before = &rest[..pos];
-        let word_start = before
+        // Folded key/marker before the escape, however
+        // spelled: joiner-split, leet, accented, or already
+        // followed by a separator run from a chained escape.
+        let trimmed = before.trim_end_matches(|c: char| {
+            c == JOINER_SENTINEL
+                || is_joiner_char(c)
+                || matches!(
+                    c,
+                    '~' | '*'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '='
+                        | '+'
+                        | '#'
+                        | '|'
+                        | '\\'
+                        | '&'
+                        | '%'
+                        | '\''
+                        | '"'
+                        | '<'
+                        | '>'
+                        | '?'
+                        | '/'
+                        | '^'
+                        | '`'
+                )
+        });
+        let word_start = trimmed
             .char_indices()
             .rev()
-            .find(|(_, c)| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .find(|(_, c)| {
+                !(c.is_alphanumeric()
+                    || matches!(c, '-' | '_' | '.' | '@' | '$' | '!')
+                    || *c == JOINER_SENTINEL
+                    || is_joiner_char(*c))
+            })
             .map(|(p, c)| p + c.len_utf8())
             .unwrap_or(0);
-        let word = &before[word_start..];
+        let word_owned: String = trimmed[word_start..]
+            .chars()
+            .filter(|c| *c != JOINER_SENTINEL && !is_joiner_char(*c))
+            .collect();
+        let word = word_owned.as_str();
         judged.push_str(before);
         if !word.is_empty()
             && (credential_name(word)
@@ -6725,6 +6903,58 @@ mod bundle_residual_tests {
             assert!(!value_has_credential_shape(benign), "{benign:?}");
         }
         for benign in ["keyboard\u{00a0}author", "password\u{00a0}policy"] {
+            assert!(!value_has_credential_shape(benign), "{benign:?}");
+        }
+        // Folded credential position: double/chained encoded
+        // separators, two encoded separators, joiner-split,
+        // leet, and accented keys/markers fail closed however
+        // encoded, short and cap-straddling.
+        for shape in [
+            "password&amp;ast;hunter2zz".to_string(),
+            "password&#38;#42;hunter2zz".to_string(),
+            "password&amp;#42;hunter2zz".to_string(),
+            "bearer&amp;ast;hunter2zz".to_string(),
+            "password&ast;&ast;hunter2zz".to_string(),
+            "bearer&ast;&ast;hunter2zz".to_string(),
+            "password&lpar;&rpar;hunter2zz".to_string(),
+            "pass\u{200b}word&ast;hunter2zz".to_string(),
+            "pass\u{00a0}word&ast;hunter2zz".to_string(),
+            "bea\u{200b}rer&ast;hunter2zz".to_string(),
+            "pa$$word&ast;hunter2zz".to_string(),
+            "p@ssword&ast;hunter2zz".to_string(),
+            "p\u{00e4}ssword*hunter2zz".to_string(),
+            "passw\u{00f6}rd*hunter2zz".to_string(),
+            "p\u{00e4}ssword&ast;hunter2zz".to_string(),
+            format!("token&amp;sol;hunter2zz{}", "x".repeat(2000)),
+            format!("token&lpar;&rpar;hunter2zz{}", "x".repeat(2000)),
+            format!("bea{}rer&ast;hunter2zz{}", '\u{200b}', "x".repeat(2000)),
+        ] {
+            assert!(!bounded_echo(&shape).contains("hunter"), "{shape:.60}");
+            assert!(
+                !bounded_detail(&shape, 256).contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(value_has_credential_shape(&shape), "{shape:.60}");
+            assert!(
+                !history_line(1, "note.text", &shape).contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(
+                !history_line(1, &shape, "west").contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(!export_with(&shape).contains("hunter"), "{shape:.60}");
+            assert!(argv_has_credentials(&[shape.clone()]), "{shape:.60}");
+        }
+        for benign in [
+            "passage&amp;ast;west",
+            "password&ast;&ast;policy",
+            "require-password&ast;&ast;true",
+            "passage*west",
+            "keyboard*layout",
+            "password*policy",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
             assert!(!value_has_credential_shape(benign), "{benign:?}");
         }
         for flood in ["\u{200b}".repeat(9000), "\t".repeat(9000)] {
