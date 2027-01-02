@@ -1161,6 +1161,453 @@ impl LockSession {
     }
 }
 
+// ------------------------------------------------------------------
+// Audit digest, lockout ladder, auth-method catalog search
+// ------------------------------------------------------------------
+
+/// What one audit event was, classified from its stored tag.
+/// Classification is by known prefix only and never echoes
+/// the event text back, so a forged audit entry cannot smuggle
+/// arbitrary text into a summary surface through the digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditEventKind {
+    Locked,
+    Unlocked,
+    Refused,
+    LockoutStarted,
+    AttemptWhileUnlocked,
+    Other,
+}
+
+impl AuditEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuditEventKind::Locked => "locked",
+            AuditEventKind::Unlocked => "unlocked",
+            AuditEventKind::Refused => "refused",
+            AuditEventKind::LockoutStarted => "lockout-started",
+            AuditEventKind::AttemptWhileUnlocked => "attempt-while-unlocked",
+            AuditEventKind::Other => "other",
+        }
+    }
+
+    /// Whether the event records a failed or refused attempt
+    /// (as opposed to a lock/unlock transition).
+    pub fn is_failure_like(self) -> bool {
+        matches!(
+            self,
+            AuditEventKind::Refused
+                | AuditEventKind::LockoutStarted
+                | AuditEventKind::AttemptWhileUnlocked
+        )
+    }
+}
+
+/// Classify one stored audit tag. Only the prefixes
+/// [`LockSession`] itself writes are recognised; anything
+/// else is `Other`, however it is spelled.
+pub fn classify_audit_event(event: &str) -> AuditEventKind {
+    // Bounded look at the tag: real tags are short, and a
+    // forged megabyte tag must not be scanned whole.
+    let head: String = event.chars().take(64).collect();
+    if head.starts_with("locked:") {
+        AuditEventKind::Locked
+    } else if head.starts_with("unlocked:") {
+        AuditEventKind::Unlocked
+    } else if head.starts_with("refused:") || head == "refused" {
+        AuditEventKind::Refused
+    } else if head == "lockout-started" {
+        AuditEventKind::LockoutStarted
+    } else if head == "attempt-while-unlocked" {
+        AuditEventKind::AttemptWhileUnlocked
+    } else {
+        AuditEventKind::Other
+    }
+}
+
+/// Counts and span of a lock audit trail, for a security
+/// surface answering "what happened, and is someone guessing?".
+/// Carries counts and timestamps only — never event text and
+/// never credential material, which the audit itself never
+/// holds either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockAuditDigest {
+    /// Entries actually scanned (at most [`MAX_AUDIT`], the
+    /// most recent ones when the input is longer).
+    pub scanned: usize,
+    /// The input held more entries than were scanned.
+    pub truncated_input: bool,
+    pub locked: usize,
+    pub unlocked: usize,
+    pub refused: usize,
+    pub lockouts_started: usize,
+    pub attempts_while_unlocked: usize,
+    pub other: usize,
+    /// Refused + lockout-started + attempt-while-unlocked.
+    pub failure_like: usize,
+    pub first_at_unix: Option<i64>,
+    pub last_at_unix: Option<i64>,
+    /// `last - first` over scanned entries, saturating and
+    /// never negative even if stamps arrive out of order.
+    pub span_secs: i64,
+    pub latest_kind: Option<AuditEventKind>,
+}
+
+impl LockAuditDigest {
+    /// One bounded line, e.g. `12 lock events, 3 refused,
+    /// 1 lockout`.
+    pub fn summary_line(&self) -> String {
+        if self.scanned == 0 {
+            return "No lock events recorded".to_string();
+        }
+        let mut line = format!("{} lock events", self.scanned);
+        if self.refused > 0 {
+            line.push_str(&format!(", {} refused", self.refused));
+        }
+        if self.lockouts_started > 0 {
+            line.push_str(&format!(", {} lockout(s)", self.lockouts_started));
+        }
+        if self.truncated_input {
+            line.push_str(" (most recent shown)");
+        }
+        line
+    }
+}
+
+/// Digest an audit trail. Scans at most the most recent
+/// [`MAX_AUDIT`] entries, so a forged or restored trail of
+/// any length costs bounded work.
+pub fn lock_audit_digest(entries: &[LockAuditEntry]) -> LockAuditDigest {
+    let start = entries.len().saturating_sub(MAX_AUDIT);
+    let scanned_entries = &entries[start..];
+    let mut digest = LockAuditDigest {
+        scanned: scanned_entries.len(),
+        truncated_input: start > 0,
+        ..Default::default()
+    };
+    let mut min_at: Option<i64> = None;
+    let mut max_at: Option<i64> = None;
+    for entry in scanned_entries {
+        let kind = classify_audit_event(&entry.event);
+        match kind {
+            AuditEventKind::Locked => digest.locked += 1,
+            AuditEventKind::Unlocked => digest.unlocked += 1,
+            AuditEventKind::Refused => digest.refused += 1,
+            AuditEventKind::LockoutStarted => digest.lockouts_started += 1,
+            AuditEventKind::AttemptWhileUnlocked => digest.attempts_while_unlocked += 1,
+            AuditEventKind::Other => digest.other += 1,
+        }
+        if kind.is_failure_like() {
+            digest.failure_like += 1;
+        }
+        min_at = Some(min_at.map_or(entry.at_unix, |m| m.min(entry.at_unix)));
+        max_at = Some(max_at.map_or(entry.at_unix, |m| m.max(entry.at_unix)));
+        digest.latest_kind = Some(kind);
+    }
+    digest.first_at_unix = scanned_entries.first().map(|e| e.at_unix);
+    digest.last_at_unix = scanned_entries.last().map(|e| e.at_unix);
+    digest.span_secs = match (min_at, max_at) {
+        (Some(lo), Some(hi)) => hi.saturating_sub(lo).max(0),
+        _ => 0,
+    };
+    digest
+}
+
+/// Most lockout steps one ladder plan projects. Beyond this
+/// the wait is at the cap anyway; the bound keeps a settings
+/// preview from rendering an unbounded table.
+pub const MAX_LOCKOUT_LADDER_STEPS: usize = 16;
+
+/// One rung of a [`LockoutLadderPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockoutStep {
+    /// 1-based lockout number, as [`LockPolicy::lockout_secs`]
+    /// takes it.
+    pub lockout_number: u32,
+    pub wait_secs: i64,
+    /// Total waiting time through this rung, saturating.
+    pub cumulative_secs: i64,
+    /// This rung's wait is at the [`MAX_LOCKOUT_SECS`] cap.
+    pub capped: bool,
+}
+
+/// What repeated failure costs under a policy: the wait at
+/// each successive lockout and the cumulative total, so a
+/// settings surface can show "5 wrong tries, then 30s, 1m,
+/// 2m…" before the user commits to the policy. Projection
+/// only — it neither locks anything nor counts attempts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LockoutLadderPlan {
+    pub steps: Vec<LockoutStep>,
+    /// Failed attempts allowed before each lockout.
+    pub attempts_per_lockout: u32,
+    pub total_wait_secs: i64,
+    /// First rung at the cap, if the ladder reaches it.
+    pub cap_reached_at: Option<u32>,
+}
+
+impl LockoutLadderPlan {
+    /// One bounded line, e.g. `5 attempts per lockout; waits
+    /// 30s, 60s, 120s (210s total)`.
+    pub fn summary_line(&self) -> String {
+        if self.steps.is_empty() {
+            return format!("{} attempts per lockout", self.attempts_per_lockout);
+        }
+        let waits: Vec<String> = self
+            .steps
+            .iter()
+            .map(|s| format!("{}s", s.wait_secs))
+            .collect();
+        format!(
+            "{} attempts per lockout; waits {} ({}s total)",
+            self.attempts_per_lockout,
+            waits.join(", "),
+            self.total_wait_secs
+        )
+    }
+}
+
+/// Project `steps` lockouts under `policy` (clamped to
+/// [`MAX_LOCKOUT_LADDER_STEPS`]). Waits come from
+/// [`LockPolicy::lockout_secs`] itself, so the ladder can
+/// never promise a shorter wait than the session enforces,
+/// whatever hostile values the policy carries.
+pub fn plan_lockout_ladder(policy: &LockPolicy, steps: usize) -> LockoutLadderPlan {
+    let steps = steps.min(MAX_LOCKOUT_LADDER_STEPS);
+    let mut plan = LockoutLadderPlan {
+        attempts_per_lockout: policy.max_attempts.max(1),
+        ..Default::default()
+    };
+    let mut cumulative: i64 = 0;
+    for i in 0..steps {
+        let lockout_number = (i as u32).saturating_add(1);
+        let wait_secs = policy.lockout_secs(lockout_number);
+        cumulative = cumulative.saturating_add(wait_secs);
+        let capped = wait_secs >= MAX_LOCKOUT_SECS;
+        if capped && plan.cap_reached_at.is_none() {
+            plan.cap_reached_at = Some(lockout_number);
+        }
+        plan.steps.push(LockoutStep {
+            lockout_number,
+            wait_secs,
+            cumulative_secs: cumulative,
+            capped,
+        });
+    }
+    plan.total_wait_secs = cumulative;
+    plan
+}
+
+/// Whether a sign-in method is something the user knows or
+/// something they have: the distinction readiness and
+/// fallback warnings turn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMethodClass {
+    Knowledge,
+    Hardware,
+}
+
+/// One sign-in method in the catalog a settings surface
+/// lists or searches. Names and class only — this module
+/// never holds credential material to catalogue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthMethodCatalogEntry {
+    pub method: AuthMethod,
+    pub label: &'static str,
+    pub class: AuthMethodClass,
+    pub needs_fallback: bool,
+}
+
+#[rustfmt::skip]
+const AUTH_METHOD_CATALOG: [AuthMethodCatalogEntry; 5] = [
+    AuthMethodCatalogEntry { method: AuthMethod::Password, label: "Password", class: AuthMethodClass::Knowledge, needs_fallback: false },
+    AuthMethodCatalogEntry { method: AuthMethod::Pin, label: "PIN", class: AuthMethodClass::Knowledge, needs_fallback: false },
+    AuthMethodCatalogEntry { method: AuthMethod::Biometric, label: "Biometric", class: AuthMethodClass::Hardware, needs_fallback: true },
+    AuthMethodCatalogEntry { method: AuthMethod::SecurityKey, label: "Security key", class: AuthMethodClass::Hardware, needs_fallback: true },
+    AuthMethodCatalogEntry { method: AuthMethod::PicturePassword, label: "Picture password", class: AuthMethodClass::Knowledge, needs_fallback: false },
+];
+
+/// Every sign-in method, in declaration order.
+pub fn auth_method_catalog() -> &'static [AuthMethodCatalogEntry] {
+    &AUTH_METHOD_CATALOG
+}
+
+/// Longest auth-method search query scanned, in chars.
+pub const MAX_AUTH_METHOD_QUERY_CHARS: usize = 32;
+
+/// Search the auth-method catalog by label or stored name
+/// (`security-key`, `pin`, …). The query is bounded,
+/// lowercased, and whitespace-collapsed; an empty query
+/// returns the whole catalog (a settings list's resting
+/// state). At most `limit` entries return, in catalog order.
+pub fn search_auth_methods(query: &str, limit: usize) -> Vec<AuthMethodCatalogEntry> {
+    let bounded: String = query.chars().take(MAX_AUTH_METHOD_QUERY_CHARS).collect();
+    let needle = bounded
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    AUTH_METHOD_CATALOG
+        .iter()
+        .filter(|entry| {
+            needle.is_empty()
+                || entry.label.to_lowercase().contains(&needle)
+                || entry.method.as_str().contains(&needle)
+                || entry.method.as_str().replace('-', " ").contains(&needle)
+        })
+        .take(limit.min(AUTH_METHOD_CATALOG.len()))
+        .copied()
+        .collect()
+}
+
+#[cfg(test)]
+mod shell_scope_lock_tests {
+    use super::*;
+
+    fn entry(at_unix: i64, event: &str) -> LockAuditEntry {
+        LockAuditEntry {
+            at_unix,
+            event: event.to_string(),
+        }
+    }
+
+    #[test]
+    fn audit_digest_counts_kinds_and_span() {
+        let entries = vec![
+            entry(100, "locked:startup"),
+            entry(160, "refused:wrong-credential"),
+            entry(170, "refused:method-not-allowed"),
+            entry(180, "lockout-started"),
+            entry(300, "unlocked:password"),
+            entry(310, "attempt-while-unlocked"),
+            entry(320, "something-forged"),
+        ];
+        let digest = lock_audit_digest(&entries);
+        assert_eq!(digest.scanned, 7);
+        assert!(!digest.truncated_input);
+        assert_eq!(digest.locked, 1);
+        assert_eq!(digest.unlocked, 1);
+        assert_eq!(digest.refused, 2);
+        assert_eq!(digest.lockouts_started, 1);
+        assert_eq!(digest.attempts_while_unlocked, 1);
+        assert_eq!(digest.other, 1);
+        assert_eq!(digest.failure_like, 4);
+        assert_eq!(digest.first_at_unix, Some(100));
+        assert_eq!(digest.last_at_unix, Some(320));
+        assert_eq!(digest.span_secs, 220);
+        assert_eq!(digest.latest_kind, Some(AuditEventKind::Other));
+        assert!(digest.summary_line().contains("7 lock events"));
+        assert!(digest.summary_line().contains("2 refused"));
+        // Classification recognises only tags the session writes.
+        assert_eq!(
+            classify_audit_event("locked:manual"),
+            AuditEventKind::Locked
+        );
+        assert_eq!(classify_audit_event("locked"), AuditEventKind::Other);
+        assert_eq!(classify_audit_event(""), AuditEventKind::Other);
+    }
+
+    #[test]
+    fn audit_digest_scans_only_most_recent_bounded_tail() {
+        let mut entries: Vec<LockAuditEntry> =
+            (0..300).map(|i| entry(i, "refused:timeout")).collect();
+        entries.push(entry(i64::MAX, "unlocked:pin"));
+        let digest = lock_audit_digest(&entries);
+        assert_eq!(digest.scanned, MAX_AUDIT);
+        assert!(digest.truncated_input);
+        assert_eq!(digest.unlocked, 1);
+        assert_eq!(digest.refused, MAX_AUDIT - 1);
+        assert_eq!(digest.latest_kind, Some(AuditEventKind::Unlocked));
+        assert!(digest.summary_line().contains("most recent shown"));
+        // Out-of-order and extreme stamps: span saturates,
+        // never wraps negative.
+        let digest = lock_audit_digest(&[
+            entry(i64::MAX, "locked:manual"),
+            entry(i64::MIN, "locked:idle"),
+        ]);
+        assert_eq!(digest.span_secs, i64::MAX);
+        assert_eq!(
+            lock_audit_digest(&[]).summary_line(),
+            "No lock events recorded"
+        );
+        // A forged giant tag classifies without a giant scan.
+        let giant = "x".repeat(1_000_000);
+        assert_eq!(classify_audit_event(&giant), AuditEventKind::Other);
+    }
+
+    #[test]
+    fn lockout_ladder_projects_backoff_to_cap() {
+        let policy = LockPolicy::default();
+        let plan = plan_lockout_ladder(&policy, 4);
+        assert_eq!(plan.attempts_per_lockout, DEFAULT_MAX_ATTEMPTS);
+        assert_eq!(
+            plan.steps.iter().map(|s| s.wait_secs).collect::<Vec<_>>(),
+            vec![30, 60, 120, 240]
+        );
+        assert_eq!(plan.steps[3].cumulative_secs, 450);
+        assert_eq!(plan.total_wait_secs, 450);
+        assert_eq!(plan.cap_reached_at, None);
+        assert!(plan.summary_line().contains("waits 30s, 60s, 120s, 240s"));
+        // Long ladders reach and report the cap.
+        let plan = plan_lockout_ladder(&policy, usize::MAX);
+        assert_eq!(plan.steps.len(), MAX_LOCKOUT_LADDER_STEPS);
+        assert_eq!(plan.steps.last().unwrap().wait_secs, MAX_LOCKOUT_SECS);
+        assert!(plan.steps.last().unwrap().capped);
+        assert!(plan.cap_reached_at.is_some());
+        let cap_at = plan.cap_reached_at.unwrap();
+        assert!(plan
+            .steps
+            .iter()
+            .filter(|s| s.lockout_number < cap_at)
+            .all(|s| !s.capped));
+    }
+
+    #[test]
+    fn lockout_ladder_handles_zero_steps_and_hostile_policy() {
+        let policy = LockPolicy {
+            max_attempts: 0,
+            base_lockout_secs: i64::MAX,
+            ..LockPolicy::default()
+        };
+        let plan = plan_lockout_ladder(&policy, 0);
+        assert!(plan.steps.is_empty());
+        assert_eq!(plan.attempts_per_lockout, 1, "zero attempts clamps to one");
+        assert_eq!(plan.total_wait_secs, 0);
+        // Hostile base wait caps immediately, never overflows.
+        let plan = plan_lockout_ladder(&policy, 3);
+        assert!(plan.steps.iter().all(|s| s.wait_secs == MAX_LOCKOUT_SECS));
+        assert_eq!(plan.cap_reached_at, Some(1));
+        assert_eq!(plan.total_wait_secs, 3 * MAX_LOCKOUT_SECS);
+    }
+
+    #[test]
+    fn auth_method_catalog_searches_by_label_and_name() {
+        assert_eq!(auth_method_catalog().len(), 5);
+        for entry in auth_method_catalog() {
+            assert_eq!(entry.needs_fallback, entry.method.needs_fallback());
+            assert_eq!(
+                entry.class == AuthMethodClass::Hardware,
+                entry.needs_fallback,
+                "{} class drifted",
+                entry.label
+            );
+        }
+        // Empty query is the resting list; limit still applies.
+        assert_eq!(search_auth_methods("", 99).len(), 5);
+        assert_eq!(search_auth_methods("  ", 2).len(), 2);
+        let hits = search_auth_methods("security key", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, AuthMethod::SecurityKey);
+        let hits = search_auth_methods("PASSWORD", 5);
+        assert_eq!(
+            hits.iter().map(|h| h.method).collect::<Vec<_>>(),
+            vec![AuthMethod::Password, AuthMethod::PicturePassword]
+        );
+        assert!(search_auth_methods("retina", 5).is_empty());
+        let long = "p".repeat(100_000);
+        assert!(search_auth_methods(&long, usize::MAX).is_empty());
+    }
+}
 #[cfg(test)]
 mod sign_in_readiness_tests {
     use super::*;
