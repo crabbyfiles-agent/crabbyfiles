@@ -1686,3 +1686,426 @@ mod notify_search_session_scope_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------- attention queue
+
+/// Most notifications one attention plan examines. Items past
+/// the cap are reported as unscanned, never silently ranked.
+pub const MAX_ATTENTION_SCAN: usize = 4_096;
+/// Most entries one attention plan returns, however large the
+/// caller's requested limit: a focus list longer than this is
+/// a second inbox, not a queue.
+pub const MAX_ATTENTION_ENTRIES: usize = 64;
+
+/// Why one unread notification earned attention score.
+/// Categories only: an entry never carries app, title, or
+/// body text, so the plan is safe to log or announce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionReason {
+    Critical,
+    ExpiringSoon,
+    HasActions,
+    Resident,
+    Aged,
+}
+
+impl AttentionReason {
+    pub const ALL: [AttentionReason; 5] = [
+        AttentionReason::Critical,
+        AttentionReason::ExpiringSoon,
+        AttentionReason::HasActions,
+        AttentionReason::Resident,
+        AttentionReason::Aged,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            AttentionReason::Critical => "critical",
+            AttentionReason::ExpiringSoon => "expiring soon",
+            AttentionReason::HasActions => "has actions",
+            AttentionReason::Resident => "resident",
+            AttentionReason::Aged => "aged",
+        }
+    }
+}
+
+/// One ranked unread notification: id, score, and the reason
+/// categories that produced the score. No text fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionEntry {
+    pub id: u64,
+    pub score: u32,
+    pub reasons: Vec<AttentionReason>,
+}
+
+/// Bounded ranking of what deserves attention first, for a
+/// badge tooltip, a "next unread" jump, or an accessibility
+/// announcement. Counts are exact for the scanned window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttentionPlan {
+    pub entries: Vec<AttentionEntry>,
+    pub scanned: usize,
+    pub unscanned: usize,
+    /// Unread items in the scanned window (before the entry cap).
+    pub unread: usize,
+    /// Read items skipped in the scanned window.
+    pub read_skipped: usize,
+    /// Later copies of an id already seen (first copy wins).
+    pub duplicates: usize,
+    /// Unread items ranked but past the entry cap.
+    pub entries_truncated: usize,
+}
+
+impl AttentionPlan {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    /// One bounded counts-only line; no notification text.
+    pub fn summary(&self) -> String {
+        let mut line = format!(
+            "attention: {} shown of {} unread",
+            self.entries.len(),
+            self.unread
+        );
+        if self.unscanned > 0 {
+            line.push_str(&format!(", {} unscanned", self.unscanned));
+        }
+        line
+    }
+}
+
+/// Rank unread notifications by urgency, imminent expiry,
+/// available actions, residency, and age (capped, so an
+/// ancient low item never outranks a fresh critical one).
+/// Ties break by newest first, then id ascending, so the
+/// order is deterministic. At most [`MAX_ATTENTION_SCAN`]
+/// items are examined and at most [`MAX_ATTENTION_ENTRIES`]
+/// entries returned; a `limit` of zero returns no entries but
+/// still reports exact counts. Ages and expiry arithmetic
+/// saturate, so hostile timestamps cannot panic it.
+pub fn plan_attention_queue(items: &[Notification], now_unix: i64, limit: usize) -> AttentionPlan {
+    let cap = limit.min(MAX_ATTENTION_ENTRIES);
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut plan = AttentionPlan {
+        scanned: items.len().min(MAX_ATTENTION_SCAN),
+        unscanned: items.len().saturating_sub(MAX_ATTENTION_SCAN),
+        ..AttentionPlan::default()
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut ranked: Vec<(u32, i64, AttentionEntry)> = Vec::new();
+    for item in items.iter().take(MAX_ATTENTION_SCAN) {
+        if !seen.insert(item.id) {
+            plan.duplicates = plan.duplicates.saturating_add(1);
+            continue;
+        }
+        if item.read {
+            plan.read_skipped = plan.read_skipped.saturating_add(1);
+            continue;
+        }
+        plan.unread = plan.unread.saturating_add(1);
+        let mut score: u32 = match item.urgency {
+            Urgency::Critical => 1_000,
+            Urgency::Normal => 400,
+            Urgency::Low => 100,
+        };
+        let mut reasons = Vec::new();
+        if item.urgency == Urgency::Critical {
+            reasons.push(AttentionReason::Critical);
+        }
+        // Expiring within the hour (but not already expired):
+        // act now or lose the chance.
+        if item
+            .expires_at_ms
+            .is_some_and(|at| at > now_ms && at <= now_ms.saturating_add(3_600_000))
+        {
+            score = score.saturating_add(150);
+            reasons.push(AttentionReason::ExpiringSoon);
+        }
+        if !item.actions.is_empty() {
+            score = score.saturating_add(50);
+            reasons.push(AttentionReason::HasActions);
+        }
+        if item.resident {
+            score = score.saturating_add(25);
+            reasons.push(AttentionReason::Resident);
+        }
+        let age_hours = now_unix.saturating_sub(item.created_unix).max(0) / 3_600;
+        if age_hours >= 24 {
+            reasons.push(AttentionReason::Aged);
+        }
+        score = score.saturating_add((age_hours.min(72) as u32).saturating_mul(2));
+        ranked.push((
+            score,
+            item.created_unix,
+            AttentionEntry {
+                id: item.id,
+                score,
+                reasons,
+            },
+        ));
+    }
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+    plan.entries_truncated = ranked.len().saturating_sub(cap);
+    plan.entries = ranked.into_iter().take(cap).map(|(_, _, e)| e).collect();
+    plan
+}
+
+// ---------------------------------------------------------------- inbox age digest
+
+/// Age buckets for [`inbox_age_digest`], oldest last except
+/// future-dated (clock skew), which is reported separately
+/// rather than folded into "fresh".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgeBucket {
+    UnderHour,
+    Hours1To6,
+    Hours6To24,
+    Days1To7,
+    OverWeek,
+    FutureDated,
+}
+
+impl AgeBucket {
+    pub const ALL: [AgeBucket; 6] = [
+        AgeBucket::UnderHour,
+        AgeBucket::Hours1To6,
+        AgeBucket::Hours6To24,
+        AgeBucket::Days1To7,
+        AgeBucket::OverWeek,
+        AgeBucket::FutureDated,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            AgeBucket::UnderHour => "under an hour",
+            AgeBucket::Hours1To6 => "1-6 hours",
+            AgeBucket::Hours6To24 => "6-24 hours",
+            AgeBucket::Days1To7 => "1-7 days",
+            AgeBucket::OverWeek => "over a week",
+            AgeBucket::FutureDated => "future dated",
+        }
+    }
+    fn of(age_secs: i64) -> AgeBucket {
+        match age_secs {
+            i64::MIN..=-1 => AgeBucket::FutureDated,
+            0..=3_599 => AgeBucket::UnderHour,
+            3_600..=21_599 => AgeBucket::Hours1To6,
+            21_600..=86_399 => AgeBucket::Hours6To24,
+            86_400..=604_799 => AgeBucket::Days1To7,
+            _ => AgeBucket::OverWeek,
+        }
+    }
+}
+
+/// Counts-only shape of the whole inbox: age buckets,
+/// urgency/read split, and feature tallies (actionable,
+/// resident, transient, expiring within a day). No app,
+/// title, or body text ever enters the digest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboxAgeDigest {
+    pub scanned: usize,
+    pub unscanned: usize,
+    pub duplicates: usize,
+    /// `(bucket, total, unread)` in [`AgeBucket::ALL`] order.
+    pub buckets: Vec<(AgeBucket, usize, usize)>,
+    pub unread_low: usize,
+    pub unread_normal: usize,
+    pub unread_critical: usize,
+    pub read: usize,
+    pub actionable: usize,
+    pub resident: usize,
+    pub transient: usize,
+    /// Expiry in the next 24h (already-expired not counted).
+    pub expiring_within_day: usize,
+    /// Age of the oldest non-future item, saturating; `None`
+    /// when the scanned window is empty or all future-dated.
+    pub oldest_age_secs: Option<i64>,
+}
+
+impl InboxAgeDigest {
+    pub fn bucket(&self, bucket: AgeBucket) -> (usize, usize) {
+        self.buckets
+            .iter()
+            .find(|(b, _, _)| *b == bucket)
+            .map(|(_, total, unread)| (*total, *unread))
+            .unwrap_or((0, 0))
+    }
+    pub fn unread_total(&self) -> usize {
+        self.unread_low
+            .saturating_add(self.unread_normal)
+            .saturating_add(self.unread_critical)
+    }
+    /// One bounded counts-only line; no notification text.
+    pub fn summary(&self) -> String {
+        let mut line = format!(
+            "inbox: {} unread ({} critical), {} read of {} scanned",
+            self.unread_total(),
+            self.unread_critical,
+            self.read,
+            self.scanned
+        );
+        if self.unscanned > 0 {
+            line.push_str(&format!(", {} unscanned", self.unscanned));
+        }
+        line
+    }
+}
+
+/// Digest the inbox shape at `now_unix`. Duplicate ids
+/// collapse first-wins (matching grouping and retention), at
+/// most [`MAX_ATTENTION_SCAN`] items are examined, and all
+/// age arithmetic saturates.
+pub fn inbox_age_digest(items: &[Notification], now_unix: i64) -> InboxAgeDigest {
+    let now_ms = now_unix.saturating_mul(1_000);
+    let mut digest = InboxAgeDigest {
+        scanned: items.len().min(MAX_ATTENTION_SCAN),
+        unscanned: items.len().saturating_sub(MAX_ATTENTION_SCAN),
+        buckets: AgeBucket::ALL.iter().map(|b| (*b, 0, 0)).collect(),
+        ..InboxAgeDigest::default()
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    for item in items.iter().take(MAX_ATTENTION_SCAN) {
+        if !seen.insert(item.id) {
+            digest.duplicates = digest.duplicates.saturating_add(1);
+            continue;
+        }
+        let age = now_unix.saturating_sub(item.created_unix);
+        if let Some(slot) = digest
+            .buckets
+            .iter_mut()
+            .find(|(b, _, _)| *b == AgeBucket::of(age))
+        {
+            slot.1 = slot.1.saturating_add(1);
+            if !item.read {
+                slot.2 = slot.2.saturating_add(1);
+            }
+        }
+        if age >= 0 {
+            digest.oldest_age_secs = Some(match digest.oldest_age_secs {
+                Some(old) => old.max(age),
+                None => age,
+            });
+        }
+        if item.read {
+            digest.read = digest.read.saturating_add(1);
+        } else {
+            match item.urgency {
+                Urgency::Low => digest.unread_low = digest.unread_low.saturating_add(1),
+                Urgency::Normal => digest.unread_normal = digest.unread_normal.saturating_add(1),
+                Urgency::Critical => {
+                    digest.unread_critical = digest.unread_critical.saturating_add(1)
+                }
+            }
+        }
+        if !item.actions.is_empty() {
+            digest.actionable = digest.actionable.saturating_add(1);
+        }
+        if item.resident {
+            digest.resident = digest.resident.saturating_add(1);
+        }
+        if item.transient {
+            digest.transient = digest.transient.saturating_add(1);
+        }
+        if item
+            .expires_at_ms
+            .is_some_and(|at| at > now_ms && at <= now_ms.saturating_add(86_400_000))
+        {
+            digest.expiring_within_day = digest.expiring_within_day.saturating_add(1);
+        }
+    }
+    digest
+}
+
+#[cfg(test)]
+mod notify_quick_search_scope_tests {
+    use super::*;
+    fn item(id: u64, urgency: Urgency, read: bool, created: i64) -> Notification {
+        let mut n = Notification::new(id, "App", "secret-title", "secret-body", urgency, created);
+        n.read = read;
+        n
+    }
+    #[test]
+    fn attention_ranks_critical_then_expiring_then_aged() {
+        let now = 100 * 86_400;
+        let mut expiring = item(2, Urgency::Normal, false, now - 60);
+        expiring.expires_at_ms = Some(now.saturating_mul(1_000) + 60_000);
+        let mut actionable = item(3, Urgency::Normal, false, now - 60);
+        actionable.actions = vec![crate::NotificationAction::new("open", "Open").unwrap()];
+        let items = vec![
+            item(1, Urgency::Low, false, now - 30 * 86_400),
+            expiring,
+            actionable,
+            item(4, Urgency::Critical, false, now - 60),
+            item(5, Urgency::Critical, true, now - 60),
+            item(4, Urgency::Critical, false, now - 60),
+        ];
+        let plan = plan_attention_queue(&items, now, 10);
+        let ids: Vec<u64> = plan.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [4, 2, 3, 1]);
+        assert_eq!((plan.unread, plan.read_skipped, plan.duplicates), (4, 1, 1));
+        assert!(plan.entries[0].reasons.contains(&AttentionReason::Critical));
+        assert!(plan.entries[1]
+            .reasons
+            .contains(&AttentionReason::ExpiringSoon));
+        assert!(plan.entries[3].reasons.contains(&AttentionReason::Aged));
+        // Ancient low (100 + capped 144) never beats fresh critical.
+        assert!(plan.entries[3].score < plan.entries[0].score);
+        assert!(!plan.summary().contains("secret"));
+    }
+    #[test]
+    fn attention_limit_zero_and_flood_are_bounded() {
+        let now = 1_000_000;
+        let items: Vec<Notification> = (0..(MAX_ATTENTION_SCAN as u64 + 10))
+            .map(|id| item(id, Urgency::Normal, false, now))
+            .collect();
+        let zero = plan_attention_queue(&items, now, 0);
+        assert!(zero.is_empty());
+        assert_eq!(zero.unread, MAX_ATTENTION_SCAN);
+        assert_eq!(zero.entries_truncated, MAX_ATTENTION_SCAN);
+        let huge = plan_attention_queue(&items, now, usize::MAX);
+        assert_eq!(huge.entries.len(), MAX_ATTENTION_ENTRIES);
+        assert_eq!(huge.unscanned, 10);
+        assert!(plan_attention_queue(&[], i64::MIN, 5).is_empty());
+        let extreme =
+            plan_attention_queue(&[item(9, Urgency::Critical, false, i64::MIN)], i64::MAX, 5);
+        assert_eq!(extreme.entries.len(), 1);
+    }
+    #[test]
+    fn age_digest_buckets_and_tallies() {
+        let now = 100 * 86_400;
+        let mut soon = item(6, Urgency::Normal, false, now - 10);
+        soon.expires_at_ms = Some(now.saturating_mul(1_000) + 3_600_000);
+        soon.resident = true;
+        let items = vec![
+            item(1, Urgency::Low, false, now - 60),
+            item(2, Urgency::Normal, false, now - 3_600),
+            item(3, Urgency::Critical, false, now - 86_400),
+            item(4, Urgency::Normal, true, now - 8 * 86_400),
+            item(5, Urgency::Normal, false, now + 3_600),
+            soon,
+            item(1, Urgency::Low, false, now - 60),
+        ];
+        let d = inbox_age_digest(&items, now);
+        assert_eq!(d.bucket(AgeBucket::UnderHour), (2, 2));
+        assert_eq!(d.bucket(AgeBucket::Hours1To6), (1, 1));
+        assert_eq!(d.bucket(AgeBucket::Days1To7), (1, 1));
+        assert_eq!(d.bucket(AgeBucket::OverWeek), (1, 0));
+        assert_eq!(d.bucket(AgeBucket::FutureDated), (1, 1));
+        assert_eq!((d.unread_critical, d.read, d.duplicates), (1, 1, 1));
+        assert_eq!((d.resident, d.expiring_within_day), (1, 1));
+        assert_eq!(d.oldest_age_secs, Some(8 * 86_400));
+        assert!(!d.summary().contains("secret"));
+    }
+    #[test]
+    fn age_digest_flood_and_extremes() {
+        let items: Vec<Notification> = (0..(MAX_ATTENTION_SCAN as u64 + 7))
+            .map(|id| item(id, Urgency::Low, false, i64::MIN))
+            .collect();
+        let d = inbox_age_digest(&items, i64::MAX);
+        assert_eq!((d.scanned, d.unscanned), (MAX_ATTENTION_SCAN, 7));
+        assert_eq!(d.bucket(AgeBucket::OverWeek).0, MAX_ATTENTION_SCAN);
+        assert_eq!(inbox_age_digest(&[], 0).oldest_age_secs, None);
+    }
+}
