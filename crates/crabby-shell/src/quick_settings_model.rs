@@ -1701,3 +1701,177 @@ mod scope_tests {
         assert!(search_tiles("zzzz").is_empty());
     }
 }
+
+// ---------- layout diff + panel announcement ----------
+
+/// Difference between two tile layouts, by tile id. `moved`
+/// holds tiles visible in both whose position changed; a pure
+/// reorder therefore reports no added/removed tiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TileLayoutDiff {
+    pub added: Vec<&'static str>,
+    pub removed: Vec<&'static str>,
+    pub moved: Vec<&'static str>,
+    pub unchanged: usize,
+}
+
+pub fn tile_layout_diff(before: &TileLayout, after: &TileLayout) -> TileLayoutDiff {
+    let mut diff = TileLayoutDiff::default();
+    for (i, kind) in after.visible().iter().enumerate() {
+        match before.visible().iter().position(|k| k == kind) {
+            None => diff.added.push(kind.id()),
+            Some(pos) if pos != i => diff.moved.push(kind.id()),
+            Some(_) => diff.unchanged += 1,
+        }
+    }
+    for kind in before.visible() {
+        if !after.visible().contains(kind) {
+            diff.removed.push(kind.id());
+        }
+    }
+    diff
+}
+
+impl TileLayoutDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.moved.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.is_empty() {
+            return "Tile layout unchanged".to_string();
+        }
+        format!(
+            "{} added, {} removed, {} moved, {} unchanged",
+            self.added.len(),
+            self.removed.len(),
+            self.moved.len(),
+            self.unchanged
+        )
+    }
+}
+
+/// Counts-only panel summary for a screen-reader announcement
+/// or tray tooltip. A forged panel (public fields) is scanned
+/// with a hard cap and flagged `truncated`; mode names are
+/// sanitised and capped before they can reach the summary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelAnnouncement {
+    pub tiles: usize,
+    pub on: usize,
+    pub actionable: usize,
+    pub degraded: usize,
+    pub unavailable: usize,
+    pub confirmation_required: usize,
+    pub sliders: usize,
+    pub active_modes: Vec<String>,
+    pub truncated: bool,
+}
+
+pub fn panel_announcement(panel: &Panel) -> PanelAnnouncement {
+    const CAP: usize = 64;
+    let mut out = PanelAnnouncement {
+        truncated: panel.tiles.len() > CAP
+            || panel.sliders.len() > CAP
+            || panel.active_modes.len() > CAP,
+        ..PanelAnnouncement::default()
+    };
+    for tile in panel.tiles.iter().take(CAP) {
+        out.tiles += 1;
+        if tile.on {
+            out.on += 1;
+        }
+        match tile.availability {
+            Availability::Available => out.actionable += 1,
+            Availability::Degraded(_) => {
+                out.actionable += 1;
+                out.degraded += 1;
+            }
+            Availability::Unavailable(_) => out.unavailable += 1,
+        }
+        if tile.requires_confirmation {
+            out.confirmation_required += 1;
+        }
+    }
+    out.sliders = panel.sliders.len().min(CAP);
+    for mode in panel.active_modes.iter().take(8) {
+        let clean: String = mode
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+            .take(32)
+            .collect();
+        let clean = clean.trim().to_string();
+        if !clean.is_empty() {
+            out.active_modes.push(clean);
+        }
+    }
+    out
+}
+
+impl PanelAnnouncement {
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "{} of {} tiles on, {} unavailable",
+            self.on, self.tiles, self.unavailable
+        );
+        if !self.active_modes.is_empty() {
+            text.push_str(&format!("; active: {}", self.active_modes.join(", ")));
+        }
+        if self.truncated {
+            text.push_str("; summary truncated");
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod quick_suite_scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_tile_layout_diff_added_removed_moved() {
+        let before = TileLayout::default();
+        let mut after = TileLayout::default();
+        after.hide(TileKind::Muted).unwrap();
+        after.show(TileKind::BatterySaver).unwrap();
+        after.move_tile(TileKind::Wifi, 2).unwrap();
+        let diff = tile_layout_diff(&before, &after);
+        assert_eq!(diff.added, ["battery-saver"]);
+        assert_eq!(diff.removed, ["mute"]);
+        assert!(diff.moved.contains(&"wifi"), "{diff:?}");
+        assert!(!diff.is_empty());
+        assert!(diff.summary().contains("1 added, 1 removed"));
+        let same = tile_layout_diff(&before, &before);
+        assert!(same.is_empty());
+        assert_eq!(same.unchanged, TileKind::DEFAULT_VISIBLE.len());
+        assert_eq!(same.summary(), "Tile layout unchanged");
+    }
+
+    #[test]
+    fn scope_panel_announcement_counts_real_panel() {
+        let s = Settings::default();
+        let ctx = PanelContext::default();
+        let panel = build_panel(&s, &ctx, &TileLayout::default());
+        let ann = panel_announcement(&panel);
+        assert_eq!(ann.tiles, TileKind::DEFAULT_VISIBLE.len());
+        assert_eq!(ann.actionable + ann.unavailable, ann.tiles);
+        assert_eq!(ann.sliders, SliderKind::ALL.len());
+        assert!(!ann.truncated);
+        assert!(ann.summary().contains("tiles on"));
+    }
+
+    #[test]
+    fn scope_panel_announcement_forged_panel_bounded() {
+        let s = Settings::default();
+        let ctx = PanelContext::default();
+        let mut panel = build_panel(&s, &ctx, &TileLayout::default());
+        let tile = panel.tiles[0].clone();
+        panel.tiles = vec![tile; 10_000];
+        panel.active_modes = vec!["Airplane mode"; 10_000];
+        let ann = panel_announcement(&panel);
+        assert_eq!(ann.tiles, 64);
+        assert!(ann.truncated);
+        assert!(ann.active_modes.len() <= 8);
+        assert!(ann.summary().contains("summary truncated"));
+    }
+}
