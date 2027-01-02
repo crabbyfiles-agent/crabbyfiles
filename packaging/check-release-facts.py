@@ -120,6 +120,7 @@ packaging/test-checker-mutations.py.
 
 Read-only. Exit 1 with one line per drift.
 """
+import colorsys
 import html
 import math
 import os
@@ -332,7 +333,11 @@ _CONFUSABLES = str.maketrans({
 #   visible-but-non-asserting contexts (footnote
 #   definitions, blockquotes, fenced/indented/inline
 #   code, pre/code/textarea elements, image alt text in
-#   inline/reference/collapsed/shortcut form) cannot
+#   inline/reference/collapsed/shortcut form, and rendered
+#   form-control/attribute text -- a select's shown option
+#   (selected, default-first, or every option of a listbox)
+#   and option/optgroup labels, an input's shown value or
+#   placeholder, an iframe's srcdoc document) cannot
 #   satisfy the claim but ARE judged for contradictions
 #   on the same positional/trigger rules above, so a
 #   visible "It was yanked." in a footnote, quote, code
@@ -359,12 +364,21 @@ _CONFUSABLES = str.maketrans({
 #   (zero scale factor, singular matrix, edge-on
 #   rotateX/rotateY), far off-screen displacement
 #   (positioned offsets, text-indent, margins,
-#   translate; logical properties folded to physical),
-#   and text color identical to the background declared
-#   in the same style. Judged values computed by CSS
+#   translate; logical properties folded to physical with
+#   the same style's direction, CSS identifier/value
+#   escapes decoded, and !important parsed as CSS does),
+#   and text color whose computed color (named/hex/rgb/
+#   hsl/color-mix/light-dark, either background spelling)
+#   equals the background declared in the same style.
+#   Judged values computed by CSS
 #   math functions (min/max/clamp and kin, color-mix
-#   alpha) are evaluated by magnitude; unjudgeable math
-#   in a judged value fails closed.
+#   alpha) are evaluated by magnitude and type-checked
+#   (mixed number/length math is an invalid declaration
+#   browsers drop, so it never hides; length-percentage
+#   mixes stay valid); unjudgeable math in a judged
+#   value fails closed, as do unjudged clip functions
+#   (path()/url()/shape()) and zero-area clip geometry
+#   (either ellipse radius, collinear polygon).
 #
 # Anything else fails closed and a human updates the pin
 # deliberately in the same change that rewords the doc;
@@ -613,8 +627,12 @@ def _segment_triggered(segment):
 # elements, retracted del/s, fallback content of replaced/
 # embedded elements (canvas/iframe/video/audio/object/
 # applet -- a supporting browser shows the element, not
-# its children), form-control content that is not page
-# text (datalist/select/option/optgroup), ruby fallback
+# its children; an iframe's srcdoc document is rendered
+# and is judged as a non-asserting carrier in the
+# scanner, as are a select's shown option and
+# option/optgroup labels and an input's shown value or
+# placeholder), form-control content that is not shown
+# page text (datalist, unshown options), ruby fallback
 # rp, and SVG definition/descriptive content (desc,
 # metadata, defs, symbol, gradients, pattern, marker,
 # clipPath, mask, filter). Non-asserting tags render
@@ -702,6 +720,92 @@ class _UnjudgedCssMath(ValueError):
     the guard fails closed on it."""
 
 
+def _css_unescape(value):
+    """Decode CSS escapes as the CSS tokenizer does: a
+    backslash plus 1-6 hex digits (and one optional
+    whitespace terminator) is that code point, a
+    backslash plus any other character is that
+    character, so display:n\\6fne, opacit\\79:0 and
+    opacity:\\30 read as the declarations a browser
+    applies. One linear pass; an escaped newline is a
+    line continuation, NUL/surrogate/out-of-range code
+    points become U+FFFD."""
+    if "\\" not in value:
+        return value
+    pieces, index, end = [], 0, len(value)
+    while index < end:
+        ch = value[index]
+        if ch != "\\":
+            pieces.append(ch)
+            index += 1
+            continue
+        index += 1
+        if index >= end:
+            pieces.append("\ufffd")
+            break
+        ch = value[index]
+        if ch in "\r\n\f":
+            if ch == "\r" and index + 1 < end \
+                    and value[index + 1] == "\n":
+                index += 1
+            index += 1
+            continue
+        if ch in "0123456789abcdefABCDEF":
+            start = index
+            while index < end and index - start < 6 \
+                    and value[index] in \
+                    "0123456789abcdefABCDEF":
+                index += 1
+            code = int(value[start:index], 16)
+            if index < end and value[index] in " \t\r\n\f":
+                if value[index] == "\r" \
+                        and index + 1 < end \
+                        and value[index + 1] == "\n":
+                    index += 1
+                index += 1
+            if code == 0 or code > 0x10FFFF \
+                    or 0xD800 <= code <= 0xDFFF:
+                pieces.append("\ufffd")
+            else:
+                pieces.append(chr(code))
+            continue
+        pieces.append(ch)
+        index += 1
+    return "".join(pieces)
+
+
+# A math value whose argument types cannot combine
+# (number with length/percentage/angle, length with
+# angle, ...): the declaration is invalid and browsers
+# drop it, so it must never judge an element invisible.
+# Distinct from None (unjudged: var()/env()/calc()
+# arithmetic, the named honest limits) and from
+# _UnjudgedCssMath (valid but unjudgeable magnitude,
+# which fails closed).
+_CSS_INVALID = object()
+_CSS_NON_LENGTH_UNITS = frozenset((
+    "s", "ms", "hz", "khz", "dpi", "dpcm", "dppx", "x",
+    "fr"))
+
+
+def _css_category(unit):
+    """The CSS value type of a parsed unit: number,
+    percentage, length, angle, or the unit itself for
+    time/frequency/resolution/flex types. Unknown
+    alphabetic units are length units this table does
+    not scale (container/viewport variants); zero is
+    zero in any of them."""
+    if unit in ("", "number"):
+        return "number"
+    if unit == "%":
+        return "percentage"
+    if unit == "deg":
+        return "angle"
+    if unit in _CSS_NON_LENGTH_UNITS:
+        return unit
+    return "length"
+
+
 def _css_unwrap_calc(value):
     """calc(<single term>) unwraps to its term; calc()
     arithmetic beyond that is a named honest limit and
@@ -727,11 +831,24 @@ def _css_eval(value, depth=0):
     with lengths normalized to px and angles to deg, or
     None when the value is not numeric or rests on a
     named honest limit (var()/env(), calc() arithmetic).
-    Zero is zero in any unit: a zero argument adopts the
-    other arguments' unit, so min(0%, 12px) is 0. Math
-    that is present but unjudgeable raises
-    _UnjudgedCssMath instead of passing silently."""
-    value = _css_unwrap_calc(value.strip())
+    Argument types are checked as CSS math requires:
+    min/max/clamp/hypot/mod/rem/round/atan2 arguments
+    must share a type, with length-percentage the one
+    compatible mix (min(0%, 12px) is 0; a nonzero
+    length against a nonzero percentage is valid but
+    basis-dependent and fails closed). Mixed
+    number/length, number/percentage, or length/angle
+    math -- opacity:min(0px,1), font-size:min(0,12px),
+    width:min(0,10px) -- is an invalid declaration
+    browsers drop, so it returns _CSS_INVALID and never
+    hides; a math result that is a number carries unit
+    "number" so font-size:min(0,0) or calc(0) is not
+    mistaken for a unitless-zero length. Math that is
+    present but unjudgeable raises _UnjudgedCssMath
+    instead of passing silently."""
+    value = value.strip()
+    calc_wrapped = value.startswith("calc(")
+    value = _css_unwrap_calc(value)
     function = re.fullmatch(r"([a-z][a-z0-9-]*)\((.*)\)",
                             value, re.S)
     if not function:
@@ -744,6 +861,8 @@ def _css_eval(value, depth=0):
             return magnitude * _CSS_UNIT_PX[unit], "px"
         if unit in _CSS_ANGLE_DEG:
             return magnitude * _CSS_ANGLE_DEG[unit], "deg"
+        if calc_wrapped and unit == "":
+            unit = "number"
         return magnitude, unit
     name, args = function.group(1), function.group(2)
     if name not in _CSS_MATH_FUNCTIONS:
@@ -763,6 +882,8 @@ def _css_eval(value, depth=0):
     parsed = []
     for arg in raw_args:
         part = _css_eval(arg, depth + 1)
+        if part is _CSS_INVALID:
+            return _CSS_INVALID
         if part is None:
             if re.search(r"\b(?:var|env|calc)\s*\(", arg):
                 return None  # named honest limit
@@ -771,23 +892,56 @@ def _css_eval(value, depth=0):
                 f"{name}() in a judged value; "
                 "failing closed")
         parsed.append(part)
-    units = {unit for magnitude, unit in parsed
-             if magnitude != 0}
-    if len(units) > 1:
-        if units == {"", "%"}:
-            # A percentage and a number in one alpha-like
-            # value: percentages are fractions there.
-            parsed = [(magnitude / 100 if unit == "%"
-                       else magnitude, "")
-                      for magnitude, unit in parsed]
-            units = {""}
-        else:
-            raise _UnjudgedCssMath(
-                f"CSS {name}() mixes incompatible units "
-                f"{sorted(units)} in a judged value; "
-                "failing closed")
-    unit = units.pop() if units else (
-        parsed[0][1] if parsed else "")
+    categories = [_css_category(unit)
+                  for _, unit in parsed]
+    if name in ("sqrt", "pow", "log", "exp",
+                "asin", "acos", "atan"):
+        if any(category != "number"
+               for category in categories):
+            return _CSS_INVALID
+    elif name in ("sin", "cos", "tan"):
+        if any(category not in ("number", "angle")
+               for category in categories):
+            return _CSS_INVALID
+    else:
+        # Same-type functions. Length-percentage is the
+        # one compatible mix; every other mix (number
+        # with anything, angle with length, time with
+        # length, ...) is invalid however small the
+        # numbers are -- zero does not adopt a type
+        # inside math.
+        distinct = set(categories)
+        if len(distinct) > 1:
+            if distinct != {"length", "percentage"}:
+                return _CSS_INVALID
+            if any(magnitude != 0 and category == "length"
+                   for (magnitude, _), category
+                   in zip(parsed, categories)) and any(
+                   magnitude != 0
+                   and category == "percentage"
+                   for (magnitude, _), category
+                   in zip(parsed, categories)):
+                raise _UnjudgedCssMath(
+                    f"CSS {name}() mixes a nonzero length "
+                    "with a nonzero percentage in a judged "
+                    "value; failing closed")
+    if name in ("sign", "sin", "cos", "tan", "log",
+                "exp", "sqrt", "pow"):
+        unit = "number"
+    elif name in ("asin", "acos", "atan", "atan2"):
+        unit = "deg"
+    elif "length" in categories:
+        unit = next(unit for (_, unit), category
+                    in zip(parsed, categories)
+                    if category == "length")
+    elif "percentage" in categories:
+        unit = "%"
+    elif "number" in categories:
+        unit = "number"
+    elif "angle" in categories:
+        unit = "deg"
+    else:
+        unit = parsed[0][1] if parsed else ""
     values = [magnitude for magnitude, _ in parsed]
     try:
         if name == "min" and values:
@@ -801,7 +955,6 @@ def _css_eval(value, depth=0):
             result = abs(values[0])
         elif name == "sign" and len(values) == 1:
             result = (values[0] > 0) - (values[0] < 0)
-            unit = ""
         elif name == "round" and 1 <= len(values) <= 2:
             interval = values[1] if len(values) == 2 else 1
             if interval == 0:
@@ -831,24 +984,19 @@ def _css_eval(value, depth=0):
         elif name in ("sin", "cos", "tan") \
                 and len(values) == 1:
             radians = math.radians(values[0]) \
-                if unit == "deg" else values[0]
+                if categories[0] == "angle" else values[0]
             result = getattr(math, name)(radians)
-            unit = ""
         elif name in ("asin", "acos", "atan") \
                 and len(values) == 1:
             result = math.degrees(
                 getattr(math, name)(values[0]))
-            unit = "deg"
         elif name == "atan2" and len(values) == 2:
             result = math.degrees(
                 math.atan2(values[0], values[1]))
-            unit = "deg"
         elif name == "log" and 1 <= len(values) <= 2:
             result = math.log(values[0], *values[1:])
-            unit = ""
         elif name == "exp" and len(values) == 1:
             result = math.exp(values[0])
-            unit = ""
         else:
             raise _UnjudgedCssMath(
                 f"CSS {name}() with {len(values)} "
@@ -872,20 +1020,28 @@ def _css_number(value):
     """A CSS number or percentage as a float (percentages
     as fractions), or None."""
     part = _css_eval(value)
-    if part is None:
+    if part is None or part is _CSS_INVALID:
         return None
     magnitude, unit = part
     if unit == "%":
         return magnitude / 100
-    return magnitude if unit == "" else None
+    return magnitude if unit in ("", "number") else None
 
 
 def _css_length(value):
     """(magnitude, unit) for a CSS length/percentage, or
-    None. Unitless is only a length when zero, but the
-    magnitude is returned either way for callers that
-    judge zero."""
-    return _css_eval(value)
+    None. A plain unitless value is returned either way
+    for callers that judge zero (unitless zero is a
+    length); a math number, angle, or time is not a
+    length however small, and invalid typed math is
+    dropped as a browser drops it."""
+    part = _css_eval(value)
+    if part is None or part is _CSS_INVALID:
+        return None
+    if part[1] == "" or _css_category(part[1]) in (
+            "length", "percentage"):
+        return part
+    return None
 
 
 def _is_zero_length(value):
@@ -1001,6 +1157,281 @@ def _css_functions(value):
         index = cursor
 
 
+# The CSS named colors, as rrggbb, so a computed-color
+# comparison can judge red against #ff0000 or
+# rgb(255,0,0) instead of comparing spellings.
+_NAMED_COLORS = {
+    "aliceblue": "f0f8ff", "antiquewhite": "faebd7", "aqua": "00ffff", "aquamarine": "7fffd4",
+    "azure": "f0ffff", "beige": "f5f5dc", "bisque": "ffe4c4", "black": "000000",
+    "blanchedalmond": "ffebcd", "blue": "0000ff", "blueviolet": "8a2be2", "brown": "a52a2a",
+    "burlywood": "deb887", "cadetblue": "5f9ea0", "chartreuse": "7fff00", "chocolate": "d2691e",
+    "coral": "ff7f50", "cornflowerblue": "6495ed", "cornsilk": "fff8dc", "crimson": "dc143c",
+    "cyan": "00ffff", "darkblue": "00008b", "darkcyan": "008b8b", "darkgoldenrod": "b8860b",
+    "darkgray": "a9a9a9", "darkgreen": "006400", "darkgrey": "a9a9a9", "darkkhaki": "bdb76b",
+    "darkmagenta": "8b008b", "darkolivegreen": "556b2f", "darkorange": "ff8c00", "darkorchid": "9932cc",
+    "darkred": "8b0000", "darksalmon": "e9967a", "darkseagreen": "8fbc8f", "darkslateblue": "483d8b",
+    "darkslategray": "2f4f4f", "darkslategrey": "2f4f4f", "darkturquoise": "00ced1", "darkviolet": "9400d3",
+    "deeppink": "ff1493", "deepskyblue": "00bfff", "dimgray": "696969", "dimgrey": "696969",
+    "dodgerblue": "1e90ff", "firebrick": "b22222", "floralwhite": "fffaf0", "forestgreen": "228b22",
+    "fuchsia": "ff00ff", "gainsboro": "dcdcdc", "ghostwhite": "f8f8ff", "gold": "ffd700",
+    "goldenrod": "daa520", "gray": "808080", "green": "008000", "greenyellow": "adff2f",
+    "grey": "808080", "honeydew": "f0fff0", "hotpink": "ff69b4", "indianred": "cd5c5c",
+    "indigo": "4b0082", "ivory": "fffff0", "khaki": "f0e68c", "lavender": "e6e6fa",
+    "lavenderblush": "fff0f5", "lawngreen": "7cfc00", "lemonchiffon": "fffacd", "lightblue": "add8e6",
+    "lightcoral": "f08080", "lightcyan": "e0ffff", "lightgoldenrodyellow": "fafad2", "lightgray": "d3d3d3",
+    "lightgreen": "90ee90", "lightgrey": "d3d3d3", "lightpink": "ffb6c1", "lightsalmon": "ffa07a",
+    "lightseagreen": "20b2aa", "lightskyblue": "87cefa", "lightslategray": "778899", "lightslategrey": "778899",
+    "lightsteelblue": "b0c4de", "lightyellow": "ffffe0", "lime": "00ff00", "limegreen": "32cd32",
+    "linen": "faf0e6", "magenta": "ff00ff", "maroon": "800000", "mediumaquamarine": "66cdaa",
+    "mediumblue": "0000cd", "mediumorchid": "ba55d3", "mediumpurple": "9370db", "mediumseagreen": "3cb371",
+    "mediumslateblue": "7b68ee", "mediumspringgreen": "00fa9a", "mediumturquoise": "48d1cc", "mediumvioletred": "c71585",
+    "midnightblue": "191970", "mintcream": "f5fffa", "mistyrose": "ffe4e1", "moccasin": "ffe4b5",
+    "navajowhite": "ffdead", "navy": "000080", "oldlace": "fdf5e6", "olive": "808000",
+    "olivedrab": "6b8e23", "orange": "ffa500", "orangered": "ff4500", "orchid": "da70d6",
+    "palegoldenrod": "eee8aa", "palegreen": "98fb98", "paleturquoise": "afeeee", "palevioletred": "db7093",
+    "papayawhip": "ffefd5", "peachpuff": "ffdab9", "peru": "cd853f", "pink": "ffc0cb",
+    "plum": "dda0dd", "powderblue": "b0e0e6", "purple": "800080", "rebeccapurple": "663399",
+    "red": "ff0000", "rosybrown": "bc8f8f", "royalblue": "4169e1", "saddlebrown": "8b4513",
+    "salmon": "fa8072", "sandybrown": "f4a460", "seagreen": "2e8b57", "seashell": "fff5ee",
+    "sienna": "a0522d", "silver": "c0c0c0", "skyblue": "87ceeb", "slateblue": "6a5acd",
+    "slategray": "708090", "slategrey": "708090", "snow": "fffafa", "springgreen": "00ff7f",
+    "steelblue": "4682b4", "tan": "d2b48c", "teal": "008080", "thistle": "d8bfd8",
+    "tomato": "ff6347", "turquoise": "40e0d0", "violet": "ee82ee", "wheat": "f5deb3",
+    "white": "ffffff", "whitesmoke": "f5f5f5", "yellow": "ffff00", "yellowgreen": "9acd32",
+}
+
+
+def _color_component(token, scale):
+    """One rgb/hsl component as a float on its scale
+    (255 for rgb channels, 100 for percentages), from a
+    number, percentage, math function, or the missing
+    component keyword none; None when unjudged or of a
+    type a color component cannot carry."""
+    token = token.strip()
+    if token == "none":
+        return 0.0
+    part = _css_eval(token)
+    if part is None or part is _CSS_INVALID:
+        return None
+    magnitude, unit = part
+    if unit == "%":
+        return magnitude / 100 * scale
+    if unit in ("", "number"):
+        return magnitude
+    return None
+
+
+def _split_color_alpha(args):
+    """(component-string, alpha-string or None) for a
+    color function argument list, splitting on the
+    top-level slash when present."""
+    parts = _split_top_level(args, "/")
+    if len(parts) == 2:
+        return parts[0], parts[1].strip()
+    if len(parts) > 2:
+        return args, ""
+    return args, None
+
+
+def _color_values(value, depth=0):
+    """A color's computed RGBA possibilities as a list
+    of (r, g, b, a) with channels 0-255 and alpha 0-1,
+    or None when the color cannot be computed here
+    (currentcolor, system colors, lab/oklch/color()
+    spaces, var()). Judged by computed color, not
+    spelling: named colors, every hex length, rgb/hsl/
+    hwb in comma or space form with math components,
+    color-mix() interpolated in srgb (or of one repeated
+    color in any space), transparent, and light-dark()
+    as its two scheme possibilities. Equality of text
+    and background is then a numeric comparison across
+    spellings (red == #f00 == hsl(0,100%,50%))."""
+    value = value.strip().lower()
+    if value == "transparent":
+        return [(0.0, 0.0, 0.0, 0.0)]
+    named = _NAMED_COLORS.get(value)
+    if named is not None:
+        return [(
+            float(int(named[0:2], 16)),
+            float(int(named[2:4], 16)),
+            float(int(named[4:6], 16)), 1.0)]
+    hex_match = re.fullmatch(r"#([0-9a-f]+)", value)
+    if hex_match:
+        digits = hex_match.group(1)
+        if len(digits) in (3, 4):
+            channels = [int(ch * 2, 16) for ch in digits]
+        elif len(digits) in (6, 8):
+            channels = [int(digits[i:i + 2], 16)
+                        for i in range(0, len(digits), 2)]
+        else:
+            return None
+        alpha = channels[3] / 255 if len(channels) == 4 \
+            else 1.0
+        return [(float(channels[0]), float(channels[1]),
+                 float(channels[2]), alpha)]
+    function = re.fullmatch(
+        r"([a-z][a-z0-9-]*)\((.*)\)", value, re.S)
+    if not function:
+        return None
+    name, args = function.group(1), function.group(2)
+    if depth >= _MAX_CSS_MATH_DEPTH:
+        raise _UnjudgedCssMath(
+            "color function nested past "
+            f"{_MAX_CSS_MATH_DEPTH} levels in a judged "
+            "value; failing closed")
+    if name == "light-dark":
+        parts = _split_top_level(args)
+        if len(parts) != 2:
+            return None
+        values = []
+        for part in parts:
+            branch = _color_values(part, depth + 1)
+            if branch is None:
+                return None
+            values.extend(branch)
+        return values
+    if name == "color-mix":
+        parts = _split_top_level(args)
+        space = None
+        if parts and parts[0].startswith("in "):
+            words = parts[0].split()
+            space = words[1] if len(words) > 1 else None
+            parts = parts[1:]
+        if len(parts) < 2:
+            return None
+        components = []
+        for part in parts:
+            percent, color_tokens = None, []
+            for token in _css_tokens(part):
+                evaluated = _css_eval(token)
+                if evaluated is not None \
+                        and evaluated is not _CSS_INVALID \
+                        and evaluated[1] == "%" \
+                        and percent is None:
+                    percent = evaluated[0]
+                else:
+                    color_tokens.append(token)
+            branch = _color_values(
+                " ".join(color_tokens), depth + 1)
+            if branch is None or len(branch) != 1:
+                return None
+            components.append((percent, branch[0]))
+        specified = sum(percent for percent, _ in
+                        components if percent is not None)
+        missing = sum(1 for percent, _ in components
+                      if percent is None)
+        share = max(0.0, 100.0 - specified) / missing \
+            if missing else 0.0
+        weighted = [(share if percent is None else percent,
+                     color)
+                    for percent, color in components
+                    if (share if percent is None
+                        else percent) != 0]
+        if not weighted:
+            return [(0.0, 0.0, 0.0, 0.0)]
+        total_weight = sum(weight for weight, _ in weighted)
+        if total_weight <= 0:
+            return None
+        # Percentages normalize to 100 for the color; a
+        # sum under 100 also scales the alpha down.
+        alpha_scale = min(1.0, total_weight / 100)
+        normalized = [(weight / total_weight * 100, color)
+                      for weight, color in weighted]
+        same_rgb = all(
+            color[:3] == normalized[0][1][:3]
+            for _, color in normalized)
+        if space not in (None, "srgb") and not same_rgb:
+            return None
+        alpha_weight = sum(weight * color[3]
+                           for weight, color in normalized)
+        if alpha_weight == 0:
+            return [(0.0, 0.0, 0.0, 0.0)]
+        channels = [
+            sum(weight * color[3] * color[channel]
+                for weight, color in normalized)
+            / alpha_weight
+            for channel in range(3)]
+        return [(channels[0], channels[1], channels[2],
+                 alpha_weight / 100 * alpha_scale)]
+    if name in ("rgb", "rgba", "hsl", "hsla", "hwb"):
+        main, alpha_token = _split_color_alpha(args)
+        tokens = _css_tokens(main)
+        if alpha_token is None and len(tokens) == 4:
+            alpha_token = tokens.pop()
+        if len(tokens) != 3:
+            return None
+        if alpha_token is None or alpha_token == "none":
+            alpha = 1.0
+        else:
+            alpha = _css_number(alpha_token)
+            if alpha is None:
+                return None
+            alpha = min(1.0, max(0.0, alpha))
+        if name in ("rgb", "rgba"):
+            channels = [_color_component(token, 255)
+                        for token in tokens]
+            if any(channel is None for channel in channels):
+                return None
+            return [tuple(
+                min(255.0, max(0.0, channel))
+                for channel in channels) + (alpha,)]
+        hue_part = _css_eval(tokens[0])
+        if hue_part is None or hue_part is _CSS_INVALID \
+                or hue_part[1] not in ("deg", "", "number"):
+            return None
+        hue = hue_part[0] % 360
+        second = _color_component(tokens[1], 100)
+        third = _color_component(tokens[2], 100)
+        if second is None or third is None:
+            return None
+        second = min(100.0, max(0.0, second)) / 100
+        third = min(100.0, max(0.0, third)) / 100
+        if name in ("hsl", "hsla"):
+            red, green, blue = colorsys.hls_to_rgb(
+                hue / 360, third, second)
+        else:
+            if second + third >= 1:
+                gray = second / (second + third)
+                red = green = blue = gray
+            else:
+                pure = colorsys.hls_to_rgb(
+                    hue / 360, 0.5, 1.0)
+                factor = 1 - second - third
+                red, green, blue = (
+                    channel * factor + second
+                    for channel in pure)
+        return [(red * 255, green * 255, blue * 255,
+                 alpha)]
+    return None
+
+
+def _colors_match(first, second):
+    """Computed-color equality across spellings, for
+    every scheme possibility: light-dark(red, blue)
+    matches light-dark(#f00, #00f) branch by branch and
+    matches a plain color only when both branches do.
+    Channels compare within rounding (a color-mix
+    midpoint 127.5 against rgb(128,0,128))."""
+    first_values = _color_values(first)
+    second_values = _color_values(second)
+    if first_values is None or second_values is None:
+        return False
+
+    def close(one, other):
+        return all(abs(one[i] - other[i]) <= 1.0
+                   for i in range(3)) \
+            and abs(one[3] - other[3]) <= 0.01
+
+    if len(first_values) == len(second_values) > 1:
+        return all(close(one, other) for one, other in
+                   zip(first_values, second_values)) or all(
+            close(one, other) for one in first_values
+            for other in second_values)
+    return all(close(one, other)
+               for one in first_values
+               for other in second_values)
+
+
 def _color_alpha_value(value, depth=0):
     """A color's alpha as a float, or None when it rests
     on an unjudged value. Judged generically, in
@@ -1024,13 +1455,34 @@ def _color_alpha_value(value, depth=0):
     function = re.fullmatch(
         r"([a-z][a-z0-9-]*)\((.*)\)", value, re.S)
     if not function:
-        # A named color is opaque; currentcolor and
-        # anything non-keyword rests on context.
-        if re.fullmatch(r"[a-z]+", value) \
-                and value != "currentcolor":
+        # A named color is opaque; currentcolor, system
+        # colors, and non-color keywords rest on context
+        # or are invalid, so their alpha is unjudged.
+        if value in _NAMED_COLORS:
             return 1.0
         return None
     name, args = function.group(1), function.group(2)
+    if name == "light-dark":
+        # The scheme is not known here, so the alpha is
+        # judged only when both branches agree on it:
+        # light-dark(transparent, transparent) is
+        # transparent in either scheme, a mixed pair is
+        # context-dependent and unjudged.
+        if depth >= _MAX_CSS_MATH_DEPTH:
+            raise _UnjudgedCssMath(
+                "light-dark() nested past "
+                f"{_MAX_CSS_MATH_DEPTH} levels in a judged "
+                "value; failing closed")
+        parts = _split_top_level(args)
+        if len(parts) != 2:
+            return None
+        alphas = [_color_alpha_value(part, depth + 1)
+                  for part in parts]
+        if any(alpha is None for alpha in alphas):
+            return None
+        if all(alpha <= 0 for alpha in alphas):
+            return 0.0
+        return alphas[0] if alphas[0] == alphas[1] else None
     if name == "color-mix":
         if depth >= _MAX_CSS_MATH_DEPTH:
             raise _UnjudgedCssMath(
@@ -1048,6 +1500,7 @@ def _color_alpha_value(value, depth=0):
             for token in _css_tokens(part):
                 evaluated = _css_eval(token)
                 if evaluated is not None \
+                        and evaluated is not _CSS_INVALID \
                         and evaluated[1] == "%" \
                         and percent is None:
                     percent = evaluated[0]
@@ -1107,27 +1560,26 @@ def _angle_is_edge_on(value):
     """An angle whose cosine is zero (90deg, 270deg,
     0.25turn, ...): a rotateX/rotateY there presents
     the element edge-on, with zero projected area."""
-    length = _css_length(value)
-    if length is None:
+    part = _css_eval(value)
+    if part is None or part is _CSS_INVALID \
+            or part[1] != "deg":
         return False
-    magnitude, unit = length
-    degrees = {"deg": magnitude, "grad": magnitude * 0.9,
-               "turn": magnitude * 360,
-               "rad": magnitude * 180 / 3.141592653589793,
-               "": magnitude}.get(unit)
-    if degrees is None:
-        return False
-    return abs(degrees % 180 - 90) < 1e-9
+    return abs(part[0] % 180 - 90) < 1e-9
 
 
 def _clip_path_is_empty(value):
     """A clip-path with zero visible area, judged by
     shape geometry: inset() whose opposite sides meet,
-    a zero-radius circle/ellipse, a rect/xywh with no
-    width or height, or a polygon collapsed to a point.
+    a zero radius on either axis of a circle/ellipse, a
+    rect/xywh with no width or height, or a polygon
+    whose vertices are collinear (or fewer than three).
     Percentages are judged against the element box;
     lengths only when a single inset is far past any
-    plausible element size."""
+    plausible element size. A clip function this cannot
+    judge geometrically -- path(), url(), shape(), any
+    other -- fails closed as empty rather than passing
+    unjudged, so a claim clipped by one never satisfies
+    the guard."""
     for name, args in _css_functions(value):
         tokens = _css_tokens(args)
         if name == "inset" and tokens:
@@ -1158,8 +1610,15 @@ def _clip_path_is_empty(value):
                        and part[1] == "%"
                        for part in (a, b)):
                     return True
-        elif name in ("circle", "ellipse") and tokens:
+        elif name == "circle" and tokens:
             if _is_zero_length(tokens[0]):
+                return True
+        elif name == "ellipse" and tokens:
+            # Either radius at zero collapses the ellipse
+            # to a line or point, whatever the other is.
+            radii = tokens[:2]
+            if any(_is_zero_length(radius)
+                   for radius in radii):
                 return True
         elif name == "xywh" and len(tokens) >= 4:
             if _is_zero_length(tokens[2]) \
@@ -1170,14 +1629,57 @@ def _clip_path_is_empty(value):
                       for token in tokens[:4]]
             if _rect_is_empty(parsed):
                 return True
-        elif name == "polygon" and tokens:
-            points = [token for token in tokens
-                      if _css_length(token) is not None]
-            if len(points) >= 2 and len(points) % 2 == 0:
-                pairs = {(points[i], points[i + 1])
-                         for i in range(0, len(points), 2)}
-                if len(pairs) == 1:
+        elif name == "polygon":
+            if tokens and tokens[0] in ("evenodd",
+                                        "nonzero"):
+                tokens = tokens[1:]
+            if any(re.search(r"\b(?:var|env)\s*\(", token)
+                   for token in tokens):
+                continue  # named honest limit
+            parsed = [_css_length(token) for token in tokens]
+            if len(parsed) < 6 or len(parsed) % 2 \
+                    or any(part is None for part in parsed):
+                # Fewer than three points, a dangling
+                # coordinate, or a coordinate that is not
+                # a length/percentage: no judged area.
+                return True
+            points = [(parsed[i], parsed[i + 1])
+                      for i in range(0, len(parsed), 2)]
+            # Coordinates compare per axis; a zero adopts
+            # its axis unit. Mixed nonzero units on an
+            # axis cannot be placed against each other
+            # here, so that polygon fails closed.
+            axes = []
+            for axis in (0, 1):
+                units = {point[axis][1] for point in points
+                         if point[axis][0] != 0}
+                if len(units) > 1:
                     return True
+                axes.append([point[axis][0]
+                             for point in points])
+            xs, ys = axes
+            # Collinearity, not signed area: a bowtie's
+            # signed area is zero while its lobes render,
+            # but vertices on one line bound no area.
+            origin = next(
+                (i for i in range(len(xs))
+                 if xs[i] != xs[0] or ys[i] != ys[0]), None)
+            if origin is None:
+                return True  # every vertex the same point
+            dx = xs[origin] - xs[0]
+            dy = ys[origin] - ys[0]
+            scale = max(1.0, abs(dx), abs(dy),
+                        max(abs(x) for x in xs),
+                        max(abs(y) for y in ys))
+            if all(abs((x - xs[0]) * dy
+                       - (y - ys[0]) * dx)
+                   <= 1e-9 * scale * scale
+                   for x, y in zip(xs, ys)):
+                return True
+        else:
+            # path(), url(), shape(), and any other clip
+            # function: unjudged geometry fails closed.
+            return True
     return False
 
 
@@ -1219,10 +1721,12 @@ def _transform_is_degenerate(value):
     return False
 
 
-# Logical properties folded to physical (LTR doc), so a
-# judged longhand is judged however it is spelled:
-# inset-inline-start is left, margin-block-start is
-# margin-top, inline-size is width, and so on.
+# Logical properties folded to physical, so a judged
+# longhand is judged however it is spelled:
+# inset-inline-start is left in LTR and right under
+# direction:rtl in the same style (the inline entries
+# swap in _effective_declarations), margin-block-start
+# is margin-top, inline-size is width, and so on.
 _LOGICAL_PROPS = {
     "inset-inline-start": "left",
     "inset-inline-end": "right",
@@ -1255,14 +1759,23 @@ _LOGICAL_SHORTHANDS = {
 }
 
 
-def _effective_declarations(style):
+def _effective_declarations(style, direction=None):
     """Effective inline declarations: comments removed,
+    CSS escapes decoded in property and value
+    (display:n\\6fne, opacit\\79:0, opacity:\\30),
     vendor prefixes folded to the standard property,
     shorthands that carry a judged longhand expanded in
     order, and the cascade within the block resolved
-    (!important beats normal, later beats earlier), so
-    `opacity:0;opacity:1` reads as visible and
-    `opacity:1!important;opacity:0` as invisible."""
+    (!important -- whitespace between ! and important
+    included, as CSS allows -- beats normal, later
+    beats earlier), so `opacity:0;opacity:1` reads as
+    visible and `opacity:1 ! important;opacity:0` as
+    invisible. Logical properties fold to physical
+    under the same style's effective direction:
+    direction:rtl makes margin-inline-start the right
+    margin and inset-inline-end the left offset,
+    wherever the direction declaration sits in the
+    block."""
     pieces, index = [], 0
     while True:
         start = style.find("/*", index)
@@ -1275,23 +1788,62 @@ def _effective_declarations(style):
             break
         index = close + 2
     style = "".join(pieces)
-    normal, important = {}, {}
-
-    def declare(prop, value, is_important):
-        prop = _LOGICAL_PROPS.get(prop, prop)
-        target = important if is_important else normal
-        target[prop] = value
-
+    raw = []
     for declaration in _split_top_level(style, ";"):
         prop, sep, value = declaration.partition(":")
         if not sep:
             continue
-        prop = prop.strip().lower()
+        prop = _css_unescape(prop.strip()).lower()
         prop = re.sub(r"^-(?:webkit|moz|ms|o)-", "", prop)
-        value = value.strip().lower()
-        is_important = value.endswith("!important")
+        value = _css_unescape(value.strip()).lower()
+        important_match = re.search(
+            r"!\s*important\s*$", value)
+        is_important = important_match is not None
         if is_important:
-            value = value[:-len("!important")].strip()
+            value = value[:important_match.start()].strip()
+        raw.append((prop, value, is_important))
+    # The effective direction: a valid ltr/rtl value,
+    # !important over normal, later over earlier; an
+    # invalid direction value is dropped as a browser
+    # drops it and does not override a valid one.
+    normal_direction = direction \
+        if direction in ("ltr", "rtl") else None
+    important_direction = None
+    for prop, value, is_important in raw:
+        if prop == "direction" and value in ("ltr", "rtl"):
+            if is_important:
+                important_direction = value
+            else:
+                normal_direction = value
+    rtl = (important_direction or normal_direction) \
+        == "rtl"
+    logical_props = dict(_LOGICAL_PROPS)
+    logical_shorthands = dict(_LOGICAL_SHORTHANDS)
+    if rtl:
+        # Inline start/end swap physical sides; block
+        # start/end are direction-independent.
+        for start_prop, end_prop in (
+                ("inset-inline-start", "inset-inline-end"),
+                ("margin-inline-start",
+                 "margin-inline-end"),
+                ("padding-inline-start",
+                 "padding-inline-end")):
+            logical_props[start_prop], \
+                logical_props[end_prop] = \
+                _LOGICAL_PROPS[end_prop], \
+                _LOGICAL_PROPS[start_prop]
+        for shorthand in ("inset-inline", "margin-inline",
+                          "padding-inline"):
+            first, second = _LOGICAL_SHORTHANDS[shorthand]
+            logical_shorthands[shorthand] = (second, first)
+    normal, important = {}, {}
+
+    def declare(prop, value, is_important):
+        prop = logical_props.get(prop, prop)
+        target = important if is_important else normal
+        target[prop] = value
+
+    for prop, value, is_important in raw:
         if prop == "overflow":
             tokens = _css_tokens(value)
             if tokens:
@@ -1299,10 +1851,10 @@ def _effective_declarations(style):
                 declare("overflow-y",
                         tokens[1] if len(tokens) > 1
                         else tokens[0], is_important)
-        elif prop in _LOGICAL_SHORTHANDS:
+        elif prop in logical_shorthands:
             tokens = _css_tokens(value)
             if 1 <= len(tokens) <= 2:
-                start, end = _LOGICAL_SHORTHANDS[prop]
+                start, end = logical_shorthands[prop]
                 declare(start, tokens[0], is_important)
                 declare(end,
                         tokens[1] if len(tokens) > 1
@@ -1327,13 +1879,10 @@ def _effective_declarations(style):
         elif prop == "background":
             declare("background", value, is_important)
             # The color layer of the shorthand, if any:
-            # a hex/transparent/function token.
-            for token in _split_top_level(value, " "):
-                token = token.strip()
-                if token == "transparent" \
-                        or re.fullmatch(r"#[0-9a-f]+", token) \
-                        or re.fullmatch(
-                            r"[a-z][a-z0-9-]*\(.*\)", token):
+            # the token that computes to a color, in
+            # whatever spelling (named, hex, function).
+            for token in _css_tokens(value):
+                if _color_values(token) is not None:
                     declare("background-color", token,
                             is_important)
                     break
@@ -1351,10 +1900,14 @@ def _effective_declarations(style):
             declare(prop, value, is_important)
     effective = dict(normal)
     effective.update(important)
+    if rtl:
+        effective["direction"] = "rtl"
+    elif "direction" in effective:
+        effective["direction"] = "ltr"
     return effective
 
 
-def _style_invisible(style):
+def _style_invisible(style, direction=None):
     """Judge an inline style by rendering category over
     its effective declarations, not by enumerating
     spellings: removal, transparency, zero size/clipped
@@ -1364,7 +1917,7 @@ def _style_invisible(style):
     parsed generically (numbers, percentages, lengths,
     alpha channels, function geometry), so a same-class
     neighbour spelling is judged with its class."""
-    decl = _effective_declarations(style)
+    decl = _effective_declarations(style, direction)
     if decl.get("display") == "none":
         return True
     for prop in ("visibility", "content-visibility"):
@@ -1379,20 +1932,22 @@ def _style_invisible(style):
         if prop in decl and _color_alpha_is_zero(decl[prop]):
             return True
     if "color" in decl:
-        color = re.sub(r"\s+", "", decl["color"])
+        # Text color identical to the background declared
+        # in the same style, by computed color across
+        # spellings: red on #ff0000, hsl(0,100%,50%) on
+        # rgb(255,0,0), a color-mix midpoint on its rgb
+        # equal, light-dark branches on their equal --
+        # in background-color or the background shorthand.
         backgrounds = []
         if "background-color" in decl:
-            backgrounds.append(re.sub(
-                r"\s+", "", decl["background-color"]))
+            backgrounds.append(decl["background-color"])
         if "background" in decl:
-            # A named-color layer of the shorthand is the
-            # token equal to the text color.
             backgrounds.extend(
-                re.sub(r"\s+", "", token)
-                for token in _split_top_level(
-                    decl["background"], " "))
-        if color != "transparent" \
-                and color in backgrounds:
+                token for token in _css_tokens(
+                    decl["background"])
+                if _color_values(token) is not None)
+        if any(_colors_match(decl["color"], background)
+               for background in backgrounds):
             return True
     if "font-size" in decl \
             and _is_zero_length(decl["font-size"]):
@@ -1452,7 +2007,16 @@ def _style_invisible(style):
             if prop in decl \
                     and _is_far_offscreen(decl[prop]):
                 return True
-    for prop in ("margin-left", "margin-top",
+    # A far negative start-side margin pulls the box
+    # off that edge; the end-side margin only widens it
+    # and the text stays. The start side is the left in
+    # LTR and the right under direction:rtl, so
+    # margin-inline-start is judged on whichever
+    # physical side it folded to, and the opposite
+    # physical margin is not judged in that direction.
+    start_margin = "margin-right" \
+        if decl.get("direction") == "rtl" else "margin-left"
+    for prop in (start_margin, "margin-top",
                  "text-indent"):
         if prop in decl and _is_far_offscreen(decl[prop]):
             return True
@@ -1493,6 +2057,32 @@ def _attr_value(attrs, name):
     return html.unescape(next(
         group for group in match.groups()
         if group is not None))
+
+
+def _self_invisible(name, attrs):
+    """Whether an element hides itself by attribute or
+    inline style (aria-hidden, hidden, invisible-by-
+    style, unshown popover), whatever its tag tier --
+    used for carrier elements (select, iframe) whose
+    tag alone is invisible-tier but whose rendered
+    attribute text is judged when they do render."""
+    if not attrs.strip(" /"):
+        return False
+    aria_hidden = _attr_value(attrs, "aria-hidden")
+    if aria_hidden is not None \
+            and aria_hidden.strip().lower() == "true":
+        return True
+    if _has_attribute(attrs, "hidden"):
+        return True
+    style = _attr_value(attrs, "style")
+    dir_value = _attr_value(attrs, "dir")
+    if style is not None and _style_invisible(
+            style,
+            dir_value.strip().lower()
+            if dir_value is not None else None):
+        return True
+    return _has_attribute(attrs, "popover") and not (
+        name == "dialog" and _has_attribute(attrs, "open"))
 
 
 def _tag_effect(name, attrs):
@@ -1562,7 +2152,7 @@ def _strip_html_tags(content):
     return "".join(pieces)
 
 
-def _classify_contexts(text):
+def _classify_contexts(text, _depth=0):
     """Split ARCHITECTURE markdown into ordered chunks by
     rendering tier: ("assert", text) for the doc's own
     assertion, ("nonassert-inline"/"nonassert-block",
@@ -1571,7 +2161,12 @@ def _classify_contexts(text):
     ("literal-inline"/"literal-block",
     "literal-html-inline"/"literal-html-block", text) for
     visible literal content (code spans/blocks, pre/code/
-    textarea elements). Truly invisible contexts (HTML
+    textarea elements). Rendered form-control/attribute
+    text (a select's shown option, option/optgroup
+    labels, an input's shown value/placeholder, an
+    iframe's srcdoc) is emitted as non-asserting like
+    image alt: judged for contradictions, never able to
+    satisfy the claim. Truly invisible contexts (HTML
     comments, non-rendered/retracted/hidden/invisible-
     by-style elements, closed dialog, closed details
     except its first summary child, link destinations/
@@ -1697,6 +2292,8 @@ def _classify_contexts(text):
 
     chunks = []
     stack = []  # [name, effect, summary_used], outermost first
+    select_stack = []  # open <select> carrier contexts
+    option_capture = None  # option being read, if any
     name_counts = {}
     invisible_count = 0
     details_pending = 0
@@ -1715,6 +2312,9 @@ def _classify_contexts(text):
         return invisible_count > 0 or details_pending > 0
 
     def emit_text(chunk):
+        if option_capture is not None:
+            option_capture["parts"].append(chunk)
+            return
         if is_invisible():
             return
         if block_depth:
@@ -1726,6 +2326,9 @@ def _classify_contexts(text):
         # Word separator in the surrounding stream, even
         # when the construct itself is invisible, so words
         # either side do not merge into one token.
+        if option_capture is not None:
+            option_capture["parts"].append(" ")
+            return
         if block_depth:
             append_chunk("nonassert-block", " ")
         else:
@@ -1736,6 +2339,9 @@ def _classify_contexts(text):
         span, image alt, code element): its own chunk in
         asserting prose, merged into the block text inside
         a blockquote/footnote."""
+        if option_capture is not None:
+            option_capture["parts"].append(chunk)
+            return
         if is_invisible():
             emit_base_space()
             return
@@ -1756,6 +2362,61 @@ def _classify_contexts(text):
                 "more than "
                 f"{_MAX_UNCLOSED_CONSTRUCTS} unclosed "
                 "markdown/HTML constructs; failing closed")
+
+    def finish_option():
+        nonlocal option_capture
+        if option_capture is not None:
+            context = option_capture["context"]
+            context["options"].append((
+                "".join(option_capture["parts"]),
+                option_capture["label"],
+                option_capture["selected"]))
+            option_capture = None
+
+    def flush_select(context):
+        # Emit what a reader sees of the select, as
+        # non-asserting carrier text like image alt:
+        # optgroup labels and every option label (shown
+        # in the dropdown), plus the shown option text --
+        # every option of a listbox (multiple or size
+        # over 1), the selected options, or the first
+        # option a closed select shows by default. An
+        # unshown option's text is not rendered and is
+        # not emitted. The select's own invisible-tier
+        # stack entry is discounted while emitting; a
+        # select inside an invisible ancestor, or hiding
+        # itself, emits nothing.
+        nonlocal invisible_count
+        if context["suppressed"]:
+            return
+        options = context["options"]
+        if context["show_all"]:
+            shown = options
+        else:
+            shown = [option for option in options
+                     if option[2]]
+            if not shown and options:
+                shown = options[:1]
+        carriers = list(context["labels"])
+        carriers.extend(label for _, label, _ in options
+                        if label is not None)
+        carriers.extend(text for text, label, _ in shown
+                        if label is None)
+        discounted = invisible_count > 0
+        if discounted:
+            invisible_count -= 1
+        try:
+            for carrier in carriers:
+                if carrier.strip():
+                    emit_nonasserting(carrier)
+        finally:
+            if discounted:
+                invisible_count += 1
+
+    def finish_select():
+        finish_option()
+        if select_stack:
+            flush_select(select_stack.pop())
 
     index = 0
     end_of_text = len(text)
@@ -1886,6 +2547,12 @@ def _classify_contexts(text):
             name = name_match.group(0).lower()
             attrs = body[name_match.end():]
             if closing:
+                if name == "option":
+                    finish_option()
+                elif name == "optgroup":
+                    finish_option()
+                elif name == "select":
+                    finish_select()
                 if name_counts.get(name):
                     # Pop up to and including the match, so
                     # a mismatched inner element cannot keep
@@ -1950,6 +2617,79 @@ def _classify_contexts(text):
                         effect = "summary"
                 elif effect == "none":
                     effect = "invisible"
+            if name == "select":
+                finish_option()
+                size_value = _attr_value(attrs, "size")
+                try:
+                    size = int(size_value) \
+                        if size_value is not None else 1
+                except ValueError:
+                    size = 1
+                select_stack.append({
+                    "options": [], "labels": [],
+                    "show_all": size > 1 or _has_attribute(
+                        attrs, "multiple"),
+                    "suppressed": is_invisible()
+                    or _self_invisible(name, attrs)})
+            elif name == "optgroup":
+                finish_option()
+                if select_stack:
+                    label = _attr_value(attrs, "label")
+                    if label is not None:
+                        select_stack[-1]["labels"].append(
+                            label)
+            elif name == "option":
+                finish_option()
+                if select_stack:
+                    option_capture = {
+                        "context": select_stack[-1],
+                        "parts": [],
+                        "label": _attr_value(attrs, "label"),
+                        "selected": _has_attribute(
+                            attrs, "selected")}
+            elif name == "iframe" and not is_invisible() \
+                    and not _self_invisible(name, attrs):
+                # The srcdoc document is what renders; its
+                # text (nested carriers included, depth
+                # bounded) is judged like alt text, while
+                # the iframe's fallback children stay
+                # invisible-tier.
+                srcdoc = _attr_value(attrs, "srcdoc")
+                if srcdoc is not None and srcdoc.strip():
+                    if _depth < 3:
+                        carrier = " ".join(
+                            chunk for _, chunk in
+                            _classify_contexts(
+                                srcdoc, _depth + 1))
+                    else:
+                        carrier = _strip_html_tags(srcdoc)
+                    if carrier.strip():
+                        emit_nonasserting(carrier)
+            elif name == "input" and effect == "none" \
+                    and not is_invisible():
+                # An input shows its value (button labels
+                # included; hidden/password/checkbox/radio/
+                # range/color/file values are not shown as
+                # text), or its placeholder while empty.
+                input_type = (_attr_value(attrs, "type")
+                              or "text").strip().lower()
+                input_value = _attr_value(attrs, "value")
+                if input_value is not None \
+                        and input_value.strip() \
+                        and input_type not in (
+                            "hidden", "password", "checkbox",
+                            "radio", "range", "color",
+                            "file", "image"):
+                    emit_nonasserting(input_value)
+                elif not (input_value or "").strip() \
+                        and input_type in (
+                            "text", "search", "tel", "url",
+                            "email", "password", "number"):
+                    placeholder = _attr_value(
+                        attrs, "placeholder")
+                    if placeholder is not None \
+                            and placeholder.strip():
+                        emit_nonasserting(placeholder)
             if name in ("img", "area", "input") \
                     and effect == "none" \
                     and not is_invisible():
@@ -1977,6 +2717,9 @@ def _classify_contexts(text):
                 details_pending -= 1
             # A visible tag is dropped with no replacement,
             # so devel<b>op</b>ment reads as one word.
+    while select_stack:
+        finish_select()
+    finish_option()
     return [(kind, "".join(pieces))
             for kind, pieces in chunks]
 
@@ -4636,6 +5379,194 @@ def self_test():
                 visible)
             assert latest_release_problems(honesty) == [], \
                 visible
+        # Category neighbours (review round 9): CSS
+        # escapes and !important whitespace are decoded/
+        # parsed as CSS does, logical folding follows the
+        # same style's direction, color judgement is by
+        # computed color (light-dark branches, named/hex/
+        # rgb/hsl/color-mix equality across background
+        # spellings), clip geometry covers either ellipse
+        # radius and collinear polygons and fails closed
+        # on unjudged clip functions, rendered form-
+        # control/attribute text is judged like alt, and
+        # mixed-type math is an invalid declaration that
+        # never hides (length-percentage mixes stay
+        # valid). Each category carries benign controls.
+        for style in (
+                r"display:n\6fne",
+                r"opacit\79:0",
+                r"opacity:\30",
+                r"visibility:\68idden",
+                "opacity:0 ! important;opacity:1",
+                "opacity:0 !/**/important;opacity:1",
+                "direction:rtl;margin-inline-start:-9999px",
+                "margin-inline-start:-9999px;direction:rtl",
+                "direction:rtl;margin-inline:-9999px 0",
+                "direction:rtl;position:absolute;"
+                "inset-inline-start:-9999px",
+                "color:light-dark(transparent,transparent)",
+                "color:light-dark(#0000,#00000000)",
+                "color:red;background:#ff0000",
+                "color:#f00;background-color:rgb(255,0,0)",
+                "color:hsl(0,100%,50%);background:red",
+                "color:rgb(255 0 0);background-color:"
+                "hsl(0 100% 50%)",
+                "color:color-mix(in srgb, red 50%, "
+                "blue 50%);background-color:rgb(128,0,128)",
+                "color:rebeccapurple;background:#663399",
+                "color:light-dark(red,blue);"
+                "background:light-dark(#f00,#00f)",
+                "clip-path:ellipse(50% 0)",
+                "clip-path:ellipse(0 50%)",
+                "clip-path:polygon(0 0, 10px 10px, "
+                "20px 20px)",
+                "clip-path:polygon(0% 0%, 50% 50%, "
+                "100% 100%)",
+                "clip-path:polygon(evenodd, 0 0, 5px 0, "
+                "10px 0)",
+                "clip-path:path('M0 0 L10 10 L20 0 Z')",
+                "clip-path:url(#clip)",
+                "font-size:min(0%,12px)",
+                "width:min(0%,10px);overflow:hidden",
+                "opacity:min(0%,100%)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            problems = latest_release_problems(honesty)
+            assert problems, style
+        for style in (
+                r"display:\62 lock",
+                r"opacity:\31",
+                r"color:\72 ed;background:blue",
+                "opacity:1 ! important;opacity:0",
+                "opacity:0;opacity:1 ! important",
+                "direction:rtl;margin-inline-end:-9999px",
+                "direction:ltr;margin-inline-end:-9999px",
+                "direction:rtl;margin-inline-start:0",
+                "color:light-dark(red,blue);"
+                "background:white",
+                "color:light-dark(transparent,red)",
+                "color:red;background:blue",
+                "color:#f00;background-color:#00f",
+                "color:hsl(0,100%,50%);background:blue",
+                "color:color-mix(in srgb, red 50%, "
+                "blue 50%);background:green",
+                "clip-path:ellipse(50% 50%)",
+                "clip-path:polygon(0 0, 10px 0, 0 10px)",
+                "clip-path:polygon(0 0, 10px 10px, "
+                "10px 0, 0 10px)",
+                "opacity:min(0px,1)",
+                "opacity:min(0%,1)",
+                "font-size:min(0,12px)",
+                "font-size:min(0,0)",
+                "width:min(0,10px);overflow:hidden",
+                "transform:scale(min(0px,1))",
+                "color:rgb(0 0 0 / min(0px,1))",
+                "opacity:min(0,1px)",
+                "font-size:calc(0)",
+                "opacity:sqrt(0px)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            assert latest_release_problems(honesty) == [], \
+                style
+        # Rendered form-control/attribute carriers: a
+        # contradiction there after the claim is judged
+        # like alt text, and the claim parked there does
+        # not satisfy the guard.
+        for tail in (
+                "<select><option selected>It was yanked."
+                "</option></select>",
+                "<select><option>It was yanked.</option>"
+                "</select>",
+                "<select multiple><option>Live detail"
+                "</option><option>It was yanked.</option>"
+                "</select>",
+                "<select><optgroup label='It was yanked'>"
+                "<option selected>Live detail</option>"
+                "</optgroup></select>",
+                "<select><option selected>Live detail"
+                "</option><option label='It was yanked'>"
+                "x</option></select>",
+                "<input value='It was yanked.'>",
+                "<input placeholder='It was yanked.'>",
+                "<iframe srcdoc='It was yanked.'></iframe>",
+                "<iframe srcdoc='<p>It was yanked.</p>'>"
+                "</iframe>"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                correct_claim + ". " + tail + "\n")
+            problems = latest_release_problems(honesty)
+            assert problems, tail
+        for parked in (
+                "<select><option selected>"
+                + correct_claim + "</option></select>\n",
+                "<select><optgroup label='"
+                + correct_claim
+                + "'><option>x</option></optgroup>"
+                "</select>\n",
+                "<input value='" + correct_claim + "'>\n",
+                "<input placeholder='" + correct_claim
+                + "'>\n",
+                "<iframe srcdoc='" + correct_claim
+                + "'></iframe>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        # Benign carriers: an unshown option's text, a
+        # placeholder behind a value, a hidden input's
+        # value, iframe fallback behind srcdoc, and a
+        # carrier inside a hidden ancestor are not
+        # rendered contradictions.
+        for tail in (
+                "<select><option selected>Live detail"
+                "</option><option>It was yanked.</option>"
+                "</select>",
+                "<input value='Live detail' "
+                "placeholder='It was yanked.'>",
+                "<input type='hidden' "
+                "value='It was yanked.'>",
+                "<iframe srcdoc='Live detail'>"
+                "It was yanked.</iframe>",
+                "<span hidden><select><option selected>"
+                "It was yanked.</option></select></span>",
+                "<select style='opacity:0'>"
+                "<option selected>It was yanked.</option>"
+                "</select>"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                correct_claim + ". " + tail + "\n")
+            assert latest_release_problems(honesty) == [], \
+                tail
+        # The dir attribute sets the same direction a
+        # direction declaration does for logical folding.
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            '<span dir="rtl" '
+            'style="margin-inline-start:-9999px">'
+            + correct_claim + "</span>\n")
+        assert latest_release_problems(honesty)
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            '<span dir="rtl" '
+            'style="margin-inline-end:-9999px">'
+            + correct_claim + "</span>\n")
+        assert latest_release_problems(honesty) == []
+        # Escape and polygon floods stay linear: decoding
+        # and collinearity are single passes.
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            '<span style="opacity:' + r"\30" * 20000
+            + '">' + correct_claim + "</span>\n")
+        started = time.monotonic()
+        problems = latest_release_problems(honesty)
+        elapsed = time.monotonic() - started
+        assert problems and elapsed < 5, elapsed
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            '<span style="clip-path:polygon('
+            + ", ".join(f"{i}px {i}px"
+                        for i in range(20000))
+            + ')">' + correct_claim + "</span>\n")
+        started = time.monotonic()
+        problems = latest_release_problems(honesty)
+        elapsed = time.monotonic() - started
+        assert problems and elapsed < 5, elapsed
         # Totality: hostile nesting in a judged value is
         # a clean guard problem (or a judged value), never
         # a traceback, and wrapper/chunk handling is
