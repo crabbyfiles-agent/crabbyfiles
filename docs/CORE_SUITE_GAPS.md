@@ -8,6 +8,46 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/AIFF-AIFC + AVI embedded-metadata editing (2027-01-01, chief lane)
+
+- Closed: AIFF/AIFC and AVI files had no editable metadata —
+  `read_tags`/`edit_tags`/`strip_metadata` returned
+  Unsupported for FORM/AIFF/AIFC and RIFF/`AVI `, and preview
+  showed neither codec facts nor tags, while WAV and MP4/MOV
+  were fully editable. Core `properties` now reads/edits/
+  batch-edits/strips AIFF `NAME`/`AUTH`/`ANNO` text chunks
+  (embedded `ID3 ` chunks read as fallback and kept in sync
+  on edit, never created when absent) and AVI `LIST INFO`
+  tags (same codes/aliases as WAV, consolidated before
+  `movi`) through the existing dispatch (Properties dialog +
+  agent `files.properties`, no catalog change). Preview
+  `aiff_metadata` surfaces COMM channels/sample rate/bit
+  depth plus tags and `avi_metadata` surfaces avih
+  dimensions/whole-number frame rate plus INFO tags, both
+  wired into `metadata_from_bytes` and the audio/video
+  preview branches. Unknown chunks and media bytes are
+  preserved byte-exact, bytes past a sane declared FORM/RIFF
+  end are carried verbatim outside the container, duplicate
+  native chunks/INFO lists consolidate on edit, and AVI
+  `idx1` offsets are validated against the actual chunk ids
+  (absolute shifted by the movi delta, movi-relative left
+  alone). VM tests only.
+- Still open: AIFF Album/Year/Track/Genre/Composer refuse by
+  name when no embedded ID3 chunk can carry them; legacy
+  non-UTF-8 AIFF text decodes as Windows-1252 (not Mac OS
+  Roman); AIFF `COMT` timestamped comments and `MARK` names
+  are preserved, not edited or stripped; OpenDML AVI
+  (`indx`/`ix##`/`LIST odml`/appended `RIFF AVIX`) rewrites
+  refuse by name (reads work), as do files whose header
+  lists the OpenDML scan cannot walk to the end,
+  ambiguous/mixed/unvalidatable or over-cap `idx1` indexes
+  (including an `idx1` past the declared RIFF end when
+  `movi` would move), multiple `movi`
+  lists, and truncated chunks in either container; AVI
+  frame rate shows only when the avih interval divides a
+  second exactly; no real producer corpus (ffmpeg/Audacity/
+  Logic AIFF, ffmpeg/VirtualDub/camera AVI), Windows
+  Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
 ## Files/MP4-M4A-MOV iTunes tag editing (2026-12-31, chief lane)
 
 - Closed: MP4/M4A/MOV files had no editable metadata —

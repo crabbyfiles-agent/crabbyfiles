@@ -100,6 +100,12 @@ pub fn metadata_from_bytes(data: &[u8]) -> Option<Metadata> {
     if let Some(m) = wav_metadata(data) {
         return Some(m);
     }
+    if let Some(m) = aiff_metadata(data) {
+        return Some(m);
+    }
+    if let Some(m) = avi_metadata(data) {
+        return Some(m);
+    }
     if let Some(m) = mp4_metadata(data) {
         return Some(m);
     }
@@ -1063,9 +1069,15 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
     if data.starts_with(b"ID3")
         || data.starts_with(b"fLaC")
         || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WAVE")
+        || (data.len() >= 12
+            && &data[0..4] == b"FORM"
+            && (&data[8..12] == b"AIFF" || &data[8..12] == b"AIFC"))
         || (data.starts_with(b"OggS") && ext != "ogv")
     {
         return H::Audio;
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"AVI " {
+        return H::Video;
     }
     if data.starts_with(b"OggS") || data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         // Ogg video, or Matroska/WebM EBML.
@@ -1140,7 +1152,9 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
         "torrent" => return H::Torrent,
         "pem" | "crt" | "cer" | "key" if textual => return H::Certificate,
         "md" | "markdown" if textual => return H::Markdown,
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => return H::Audio,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "aiff" | "aif" | "aifc" => {
+            return H::Audio
+        }
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => return H::Video,
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ppm" | "pgm" | "pnm" | "tif"
         | "tiff" | "avif" | "heic" | "ico" => return H::Image,
@@ -1189,6 +1203,9 @@ pub fn preview_document(name: &str, data: &[u8], max_lines: usize) -> PreviewDoc
             }
         }
         H::Video => {
+            if let Some(meta) = avi_metadata(data) {
+                doc.absorb(meta);
+            }
             if let Some(meta) = mp4_metadata(data) {
                 doc.absorb(meta);
             }
@@ -1962,7 +1979,13 @@ pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
         pos = next;
     }
     // RIFF INFO / embedded ID3 tag fields, in field order.
-    let tag_fields = crate::properties::wav_info_fields(data);
+    push_tag_fields(&mut meta, &crate::properties::wav_info_fields(data));
+    Some(meta)
+}
+
+/// Tag fields in Details-tab field order, shared by the
+/// WAV/AIFF/AVI preview summaries.
+fn push_tag_fields(meta: &mut Metadata, tag_fields: &[(crate::properties::TagField, String)]) {
     for field in [
         crate::properties::TagField::Title,
         crate::properties::TagField::Artist,
@@ -1977,6 +2000,149 @@ pub fn wav_metadata(data: &[u8]) -> Option<Metadata> {
             meta.push(field.label(), value.clone());
         }
     }
+}
+
+/// AIFF/AIFC `COMM` summary (channels, sample rate from the
+/// 80-bit extended float, bit depth) plus the text-chunk /
+/// embedded-ID3 tag fields, from the same lenient parse
+/// Properties uses.
+pub fn aiff_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.len() < 12
+        || !data.starts_with(b"FORM")
+        || (&data[8..12] != b"AIFF" && &data[8..12] != b"AIFC")
+    {
+        return None;
+    }
+    let mut meta = Metadata::new(if &data[8..12] == b"AIFC" {
+        "AIFF-C audio"
+    } else {
+        "AIFF audio"
+    });
+    let mut pos = 12usize;
+    let mut walked = 0usize;
+    while pos + 8 <= data.len() && walked < 100_000 {
+        walked += 1;
+        let id = &data[pos..pos + 4];
+        let len = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start
+            .checked_add(len)
+            .map(|end| end.min(data.len()))
+            .unwrap_or(data.len());
+        let body = &data[body_start..body_end];
+        if id == b"COMM" && body.len() >= 18 {
+            let channels = i16::from_be_bytes(body[0..2].try_into().unwrap());
+            let bits = i16::from_be_bytes(body[6..8].try_into().unwrap());
+            if channels > 0 {
+                meta.push("Channels", channels.to_string());
+            }
+            if let Some(rate) = extended_float(&body[8..18]) {
+                if rate >= 1.0 && rate <= 100_000_000.0 {
+                    if (rate - rate.round()).abs() < 0.01 {
+                        meta.push("Sample rate", format!("{} Hz", rate.round() as u64));
+                    } else {
+                        meta.push("Sample rate", format!("{rate:.1} Hz"));
+                    }
+                }
+            }
+            if bits > 0 {
+                meta.push("Bit depth", format!("{bits} bit"));
+            }
+        }
+        let Some(next) = body_start
+            .checked_add(len)
+            .and_then(|end| end.checked_add(len % 2))
+        else {
+            break;
+        };
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    push_tag_fields(&mut meta, &crate::properties::aiff_tag_fields(data));
+    Some(meta)
+}
+
+/// 80-bit IEEE extended float (AIFF sample rate): sign,
+/// 15-bit exponent biased by 16383, 64-bit mantissa with an
+/// explicit integer bit.
+fn extended_float(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let sign = if bytes[0] & 0x80 != 0 { -1.0 } else { 1.0 };
+    let exponent = (((bytes[0] & 0x7F) as i32) << 8) | bytes[1] as i32;
+    let mantissa = u64::from_be_bytes(bytes[2..10].try_into().ok()?);
+    if exponent == 0 && mantissa == 0 {
+        return Some(0.0);
+    }
+    if exponent == 0x7FFF {
+        return None; // infinity / NaN: not a sample rate
+    }
+    Some(sign * (mantissa as f64) * 2f64.powi(exponent - 16383 - 63))
+}
+
+/// AVI `avih` summary (dimensions, whole-number frame rate)
+/// plus the `LIST INFO` tag fields, from the same lenient
+/// parse Properties uses. A frame interval that does not
+/// divide a second exactly (e.g. 30000/1001 material stored
+/// as 33367 µs) shows no frame rate rather than a rounded
+/// one presented as exact.
+pub fn avi_metadata(data: &[u8]) -> Option<Metadata> {
+    if data.len() < 12 || !data.starts_with(b"RIFF") || &data[8..12] != b"AVI " {
+        return None;
+    }
+    let mut meta = Metadata::new("AVI video");
+    fn push_avih(meta: &mut Metadata, body: &[u8]) {
+        let u32_at = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(body.get(at..at + 4)?.try_into().ok()?))
+        };
+        if let Some(micro) = u32_at(0) {
+            if micro > 0 && 1_000_000 % micro == 0 {
+                meta.push("Frame rate", format!("{} fps", 1_000_000 / micro));
+            }
+        }
+        if let (Some(width), Some(height)) = (u32_at(32), u32_at(36)) {
+            if width > 0 && height > 0 {
+                meta.push("Dimensions", format!("{width} × {height} px"));
+            }
+        }
+    }
+    fn walk(data: &[u8], start: usize, end: usize, depth: usize, meta: &mut Metadata) {
+        if depth > 3 {
+            return;
+        }
+        let mut pos = start;
+        let mut walked = 0usize;
+        while pos + 8 <= end.min(data.len()) && walked < 100_000 {
+            walked += 1;
+            let id = &data[pos..pos + 4];
+            let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let body_start = pos + 8;
+            let body_end = body_start
+                .checked_add(len)
+                .map(|e| e.min(end.min(data.len())))
+                .unwrap_or(end.min(data.len()));
+            if id == b"avih" {
+                push_avih(meta, &data[body_start..body_end]);
+            } else if id == b"LIST" && data.get(body_start..body_start + 4) == Some(&b"hdrl"[..]) {
+                walk(data, body_start + 4, body_end, depth + 1, meta);
+            }
+            let Some(next) = body_start
+                .checked_add(len)
+                .and_then(|e| e.checked_add(len % 2))
+            else {
+                break;
+            };
+            if next <= pos {
+                break;
+            }
+            pos = next;
+        }
+    }
+    walk(data, 12, data.len(), 0, &mut meta);
+    push_tag_fields(&mut meta, &crate::properties::avi_tag_fields(data));
     Some(meta)
 }
 
