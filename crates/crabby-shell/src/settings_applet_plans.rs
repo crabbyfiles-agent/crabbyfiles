@@ -1019,6 +1019,651 @@ fn decode_judgement(text: &str) -> String {
 /// tokenizer, secretary, passage=west, session timeout,
 /// cookie banner, require-password true, password policy)
 /// stay byte-exact. Input is bounded by callers.
+/// Generative credential-position shield, one judgement in
+/// every sink: a credential key/marker however spelled —
+/// separator-split (`pass~word`, `bea*rer`, `pass/word`),
+/// joiner/combining-split with dropped material of any
+/// length, leet (`pa$$word`, `b3arer`), accented/confusable
+/// folded — followed by a separator run of any length or
+/// encoding depth (glued/assignment/whitespace separators,
+/// entity/percent/backslash spellings, a literal redacted
+/// marker used as a shield) and a value, rewrites to the
+/// canonical `key=value` spelling the redactor already
+/// judges, so display, contains, capped, history, export,
+/// and argv sinks cannot diverge over spelling. Benign
+/// topic/flag/copula/weak-prose values keep their prose
+/// judgement and stay byte-exact, as do benign bearers
+/// (keyboard, author, tokenizer, secretary, passage).
+/// Linear: each candidate folds at most a bounded key
+/// prefix, dropped runs are skipped whole, and a failed
+/// candidate advances one character.
+fn generative_credential_shield(text: &str) -> String {
+    const TOPIC: &[&str] = &[
+        "policy",
+        "policies",
+        "rules",
+        "count",
+        "menu",
+        "status",
+        "settings",
+        "recipe",
+        "recipes",
+        "guide",
+        "help",
+        "info",
+        "page",
+        "expiry",
+        "timeout",
+        "limit",
+        "banner",
+        "through",
+        "feature",
+        "drop",
+        "location",
+        "ring",
+        "changed",
+        "updated",
+        "expired",
+        "required",
+        "layout",
+        "method",
+        "methods",
+        "type",
+        "kind",
+        "mode",
+        "length",
+        "complexity",
+        "enabled",
+        "disabled",
+        "name",
+        "features",
+    ];
+    const FLAG: &[&str] = &[
+        "true", "false", "yes", "no", "on", "off", "enabled", "disabled", "required", "optional",
+        "none", "null", "unset", "never", "always",
+    ];
+    const EXACT: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "passkey",
+        "pincode",
+        "otpcode",
+        "authcode",
+        "recoverycode",
+        "secretkey",
+        "accesskey",
+        "privatekey",
+        "apikey",
+        "authkey",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "session",
+        "token",
+        "secret",
+        "pass",
+        "pin",
+        "pwd",
+        "auth",
+        "otp",
+        "mnemonic",
+        "mfa",
+        "2fa",
+        "basic",
+        "key",
+        "bearer",
+    ];
+    const MATERIAL: &[&str] = &[
+        "hash", "value", "key", "code", "token", "secret", "id", "data", "field", "header",
+        "digest", "salt", "cookie", "session", "entry", "material", "store", "pair", "ring",
+        "file", "phrase",
+    ];
+    fn combining(c: char) -> bool {
+        matches!(c,
+            '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}' | '\u{05bf}'
+            | '\u{05c1}'..='\u{05c2}' | '\u{05c4}'..='\u{05c7}'
+            | '\u{0610}'..='\u{061a}' | '\u{064b}'..='\u{065f}'
+            | '\u{0670}' | '\u{06d6}'..='\u{06dc}'
+            | '\u{06df}'..='\u{06e4}' | '\u{06e7}'..='\u{06e8}'
+            | '\u{06ea}'..='\u{06ed}' | '\u{0711}'
+            | '\u{0730}'..='\u{074a}' | '\u{07a6}'..='\u{07b0}'
+            | '\u{07eb}'..='\u{07f3}' | '\u{0816}'..='\u{082d}'
+            | '\u{0859}'..='\u{085b}' | '\u{08d3}'..='\u{0902}'
+            | '\u{0e31}' | '\u{0e34}'..='\u{0e3a}'
+            | '\u{0e47}'..='\u{0e4e}' | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+            | '\u{2cef}'..='\u{2cf1}' | '\u{2de0}'..='\u{2dff}'
+            | '\u{302a}'..='\u{302f}' | '\u{3099}'..='\u{309a}'
+            | '\u{a66f}'..='\u{a672}' | '\u{a674}'..='\u{a67d}'
+            | '\u{a69e}'..='\u{a69f}' | '\u{a6f0}'..='\u{a6f1}'
+            | '\u{a8e0}'..='\u{a8f1}' | '\u{a926}'..='\u{a92d}'
+            | '\u{a947}'..='\u{a951}' | '\u{fb1e}'
+            | '\u{fe20}'..='\u{fe2f}' | '\u{101fd}'
+            | '\u{102e0}' | '\u{10376}'..='\u{1037a}'
+            | '\u{10a01}'..='\u{10a0f}' | '\u{1d165}'..='\u{1d169}'
+            | '\u{1d16d}'..='\u{1d172}' | '\u{1d17b}'..='\u{1d182}'
+            | '\u{1d185}'..='\u{1d18b}' | '\u{1d1aa}'..='\u{1d1ad}'
+            | '\u{1d242}'..='\u{1d244}' | '\u{1da00}'..='\u{1daaf}'
+            | '\u{1e000}'..='\u{1e02a}' | '\u{1e130}'..='\u{1e136}'
+            | '\u{e0100}'..='\u{e01ef}')
+    }
+    fn dropped(c: char) -> bool {
+        c == JOINER_SENTINEL || is_joiner_char(c) || combining(c)
+    }
+    fn folded_letter(c: char) -> Option<char> {
+        match c {
+            '@' => Some('a'),
+            '$' => Some('s'),
+            '!' => Some('i'),
+            '3' => Some('e'),
+            '4' => Some('a'),
+            '0' => Some('o'),
+            '5' => Some('s'),
+            '7' => Some('t'),
+            '8' => Some('b'),
+            _ => fold_char(c),
+        }
+    }
+    // Length of an encoded separator spelling at `at`
+    // (entity, percent, or backslash escape), whatever it
+    // decodes to and however deep the encoding chain runs:
+    // a chained spelling is consumed whole in one scan.
+    fn encoded_sep_len(chars: &[char], at: usize) -> Option<usize> {
+        // Chain state: what the last decoded level spelled.
+        // An encoded ampersand/percent/backslash introduces
+        // the next level's body directly (`&amp;ast;`,
+        // `&#38;#42;`, `%26amp;ast;`, `&percnt;2A`), so any
+        // encoding depth consumes whole in one linear scan
+        // and no leftover entity body can pose as the value.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Level {
+            Introducer,
+            Amp,
+            Percent,
+            Backslash,
+            Done,
+        }
+        fn level_of(c: char) -> Level {
+            match c {
+                '&' => Level::Amp,
+                '%' => Level::Percent,
+                '\\' => Level::Backslash,
+                _ => Level::Done,
+            }
+        }
+        fn entity_body(chars: &[char], at: usize) -> Option<(usize, Level)> {
+            let mut j = at;
+            let level = if chars.get(j) == Some(&'#') {
+                j += 1;
+                let radix = if matches!(chars.get(j), Some('x' | 'X')) {
+                    j += 1;
+                    16
+                } else {
+                    10
+                };
+                let start = j;
+                while j < chars.len() && j - start < 8 && chars[j].is_digit(radix) {
+                    j += 1;
+                }
+                if j == start {
+                    return None;
+                }
+                let code: String = chars[start..j].iter().collect();
+                u32::from_str_radix(&code, radix)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(level_of)
+                    .unwrap_or(Level::Done)
+            } else {
+                let start = j;
+                while j < chars.len() && j - start < 16 && chars[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                if j == start {
+                    return None;
+                }
+                let name: String = chars[start..j]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                match name.as_str() {
+                    "amp" => Level::Amp,
+                    "percnt" => Level::Percent,
+                    "bsol" => Level::Backslash,
+                    _ => Level::Done,
+                }
+            };
+            if chars.get(j) != Some(&';') {
+                return None;
+            }
+            Some((j + 1, level))
+        }
+        fn percent_body(chars: &[char], at: usize) -> Option<(usize, Level)> {
+            let hex = chars.get(at..at + 2)?;
+            if !hex.iter().all(|h| h.is_ascii_hexdigit()) {
+                return None;
+            }
+            let code: String = hex.iter().collect();
+            let byte = u8::from_str_radix(&code, 16).ok()?;
+            Some((at + 2, level_of(byte as char)))
+        }
+        fn escape_body(chars: &[char], at: usize) -> Option<(usize, Level)> {
+            let width = match chars.get(at) {
+                Some('u') => 4,
+                Some('x') => 2,
+                _ => return None,
+            };
+            let hex = chars.get(at + 1..at + 1 + width)?;
+            if !hex.iter().all(|h| h.is_ascii_hexdigit()) {
+                return None;
+            }
+            let code: String = hex.iter().collect();
+            let level = u32::from_str_radix(&code, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(level_of)
+                .unwrap_or(Level::Done);
+            Some((at + 1 + width, level))
+        }
+        let mut i = at;
+        let mut level = Level::Introducer;
+        let mut consumed_any = false;
+        loop {
+            let next = match level {
+                Level::Introducer => match chars.get(i) {
+                    Some('&' | '\u{f0026}') => entity_body(chars, i + 1),
+                    Some('%') => percent_body(chars, i + 1),
+                    Some('\\') => escape_body(chars, i + 1),
+                    _ => None,
+                },
+                Level::Amp => entity_body(chars, i),
+                Level::Percent => percent_body(chars, i),
+                Level::Backslash => escape_body(chars, i),
+                Level::Done => None,
+            };
+            match next {
+                Some((end, next_level)) => {
+                    i = end;
+                    level = next_level;
+                    consumed_any = true;
+                }
+                None => break,
+            }
+        }
+        consumed_any.then_some(i - at)
+    }
+    fn marker_shield_len(chars: &[char], at: usize) -> Option<usize> {
+        for marker in ["<redacted>", "[redacted]"] {
+            let m: Vec<char> = marker.chars().collect();
+            if chars.len() - at >= m.len()
+                && chars[at..at + m.len()]
+                    .iter()
+                    .zip(&m)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return Some(m.len());
+            }
+        }
+        None
+    }
+    // Separator run after a key/marker: whitespace, dropped
+    // material, glued/assignment punctuation, encoded
+    // spellings of any depth, and literal-marker shields,
+    // in any mixture or repetition. Returns (end, saw
+    // assignment separator, saw any separator).
+    fn separator_run(chars: &[char], at: usize) -> (usize, bool, bool, bool) {
+        let mut i = at;
+        let mut assignment = false;
+        let mut any = false;
+        let mut glued = false;
+        loop {
+            let Some(&c) = chars.get(i) else { break };
+            if dropped(c) || c == ' ' {
+                i += 1;
+                any = true;
+            } else if ('\u{f0000}'..='\u{f007f}').contains(&c) {
+                // An encoded punctuation sentinel is a
+                // separator step; an encoded ampersand
+                // consumes its entity chain whole.
+                if let Some(len) = encoded_sep_len(chars, i) {
+                    i += len;
+                } else {
+                    i += 1;
+                }
+                any = true;
+                glued = true;
+            } else if matches!(
+                c,
+                '=' | ':' | '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%' | '+' | '*' | '/'
+            ) {
+                // An encoded spelling starting here is
+                // consumed whole; a bare separator char is
+                // one step of the run.
+                if let Some(len) = encoded_sep_len(chars, i) {
+                    i += len;
+                } else {
+                    assignment |= matches!(c, '=' | ':');
+                    i += 1;
+                }
+                any = true;
+                glued = true;
+            } else if let Some(len) = marker_shield_len(chars, i) {
+                i += len;
+                any = true;
+                glued = true;
+            } else {
+                break;
+            }
+        }
+        (i, assignment, any, glued)
+    }
+    fn folded_value(chars: &[char], at: usize) -> (String, usize) {
+        let mut folded = String::new();
+        let mut i = at;
+        while i < chars.len() && folded.len() < 32 {
+            let c = chars[i];
+            if dropped(c) {
+                i += 1;
+                continue;
+            }
+            match folded_letter(c) {
+                Some(letter) if c.is_alphanumeric() || matches!(c, '@' | '$' | '!') => {
+                    folded.push(letter);
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        (folded, i)
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if dropped(c) {
+            // A dropped run copies whole and never counts
+            // toward any bound.
+            let start = i;
+            while i < chars.len() && dropped(chars[i]) {
+                i += 1;
+            }
+            out.extend(&chars[start..i]);
+            continue;
+        }
+        let boundary =
+            i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '@' | '$' | '!'));
+        if !boundary || folded_letter(c).is_none() || !c.is_alphanumeric() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // Fold a bounded key prefix: letters however split
+        // by dropped material or internal separators.
+        // `ends[k]` is the index just past the k-th folded
+        // letter; `space_split[k]` records a plain-space
+        // split inside the first k letters and the folded
+        // segment boundaries around it.
+        let mut folded = String::new();
+        let mut ends: Vec<usize> = Vec::new();
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut seg_start = 0usize;
+        let mut j = i;
+        while folded.len() < 28 && j < chars.len() {
+            let ch = chars[j];
+            if dropped(ch) {
+                j += 1;
+                continue;
+            }
+            if let Some(len) = encoded_sep_len(&chars, j) {
+                if folded.is_empty() {
+                    break;
+                }
+                j += len;
+                continue;
+            }
+            if ('\u{f0000}'..='\u{f007f}').contains(&ch) {
+                // An encoded punctuation sentinel inside a
+                // split key (`pass<sol>word`) is an internal
+                // separator, never a shield.
+                if folded.is_empty() {
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            if ch == ' '
+                || matches!(
+                    ch,
+                    '-' | '_' | '.' | '/' | '|' | '#' | '~' | '\\' | '*' | '&' | '%' | '+'
+                )
+            {
+                if folded.is_empty() {
+                    break;
+                }
+                if ch == ' ' && folded.len() > seg_start {
+                    segments.push((seg_start, folded.len()));
+                    seg_start = folded.len();
+                }
+                j += 1;
+                continue;
+            }
+            match folded_letter(ch) {
+                Some(letter) if ch.is_alphanumeric() || matches!(ch, '@' | '$' | '!') => {
+                    folded.push(letter);
+                    j += 1;
+                    ends.push(j);
+                }
+                _ => break,
+            }
+        }
+        if folded.len() > seg_start {
+            segments.push((seg_start, folded.len()));
+        }
+        // Longest judging prefix first, so a separator-split
+        // key (`pass~word~value`) judges whole and never
+        // leaks the tail past its first fragment.
+        let mut handled = false;
+        for prefix_len in (3..=folded.len()).rev() {
+            let prefix = &folded[..prefix_len];
+            // Prefilter before the segment judgement: a
+            // judging prefix is exact or ends in a needle,
+            // material, or compound ending, so a separator
+            // flood candidate never rejudges every prefix.
+            const ENDINGS: &[&str] = &[
+                "password",
+                "passwd",
+                "passphrase",
+                "passcode",
+                "passkey",
+                "credential",
+                "credentials",
+                "authorization",
+                "cookie",
+                "session",
+                "token",
+                "secret",
+                "mnemonic",
+                "bearer",
+                "basic",
+                "key",
+                "code",
+                "phrase",
+                "pwd",
+                "otp",
+                "auth",
+                "mfa",
+                "2fa",
+                "hash",
+                "value",
+                "id",
+                "data",
+                "field",
+                "header",
+                "digest",
+                "salt",
+                "entry",
+                "material",
+                "store",
+                "pair",
+                "ring",
+                "file",
+            ];
+            if !EXACT.contains(&prefix)
+                && !(ENDINGS.iter().any(|ending| prefix.ends_with(ending))
+                    && credential_key(prefix))
+            {
+                continue;
+            }
+            // A plain-space split joins only an exact
+            // needle/marker, a stem plus material word, or
+            // a label ending in a needle (`user password`);
+            // two benign words gluing into a key ending
+            // (`unknown key`, `banana hockey`) never join.
+            let space_segments: Vec<&(usize, usize)> = segments
+                .iter()
+                .filter(|(start, _)| *start < prefix_len)
+                .collect();
+            if space_segments.len() > 1 {
+                let last = space_segments[space_segments.len() - 1];
+                let last_word = &folded[last.0..prefix_len.min(last.1)];
+                let first_word = &folded[space_segments[0].0..space_segments[0].1];
+                let stem_material = MATERIAL.contains(&last_word)
+                    && matches!(
+                        first_word,
+                        "api"
+                            | "private"
+                            | "public"
+                            | "verification"
+                            | "seed"
+                            | "reset"
+                            | "backup"
+                            | "master"
+                            | "ssh"
+                            | "gpg"
+                            | "encryption"
+                            | "signing"
+                            | "recovery"
+                            | "security"
+                            | "login"
+                            | "confirmation"
+                            | "factor"
+                            | "host"
+                            | "device"
+                            | "license"
+                            | "product"
+                            | "activation"
+                            | "auth"
+                            | "access"
+                            | "secret"
+                            | "session"
+                            | "cookie"
+                            | "pass"
+                    );
+                let strong_last = EXACT.contains(&last_word)
+                    && !matches!(
+                        last_word,
+                        "pass"
+                            | "cookie"
+                            | "session"
+                            | "otp"
+                            | "pin"
+                            | "pwd"
+                            | "auth"
+                            | "key"
+                            | "basic"
+                    );
+                if !EXACT.contains(&prefix) && !strong_last && !stem_material {
+                    continue;
+                }
+            }
+            let (value_at, assignment, any_sep, glued_sep) =
+                separator_run(&chars, ends[prefix_len - 1]);
+            if !any_sep || value_at >= chars.len() {
+                continue;
+            }
+            let (value, value_end) = folded_value(&chars, value_at);
+            if value.is_empty() {
+                continue;
+            }
+            // Benign prose judgement, shared: topic, flag,
+            // copula, scheme-marker, and weak-prose values
+            // stay exact. An assignment separator makes a
+            // topic word a value, not prose (`password=policy`
+            // is the redactor's call, left untouched here);
+            // a flag after a require-prefixed key stays exact
+            // in every spelling.
+            let following_at = separator_run(&chars, value_end).0;
+            let (following, _) = folded_value(&chars, following_at);
+            let weak = matches!(
+                prefix,
+                "pass" | "cookie" | "session" | "otp" | "pin" | "pwd" | "auth" | "key" | "basic"
+            );
+            let benign = matches!(value.as_str(), "bearer" | "basic")
+                || (FLAG.contains(&value.as_str())
+                    && (!assignment || prefix.starts_with("require")))
+                || (!assignment
+                    && (TOPIC.contains(&value.as_str())
+                        || (!glued_sep
+                            && (matches!(value.as_str(), "are" | "is" | "was" | "were")
+                                || (value.ends_with("ed") && !following.is_empty())
+                                || (credential_key(&value)
+                                    && matches!(
+                                        following.as_str(),
+                                        "are" | "is" | "was" | "were" | "have" | "has" | "been"
+                                    ))
+                                || (weak
+                                    && value.chars().all(|ch| ch.is_ascii_alphabetic())
+                                    && !following.is_empty()
+                                    && !MATERIAL.contains(&value.as_str())
+                                    && !credential_key(&value))))));
+            if benign {
+                // Canonical prose spelling: the glued or
+                // encoded separator that spelled the prose
+                // gap (`password &ast; policy`) must not
+                // rejudge as a glued value downstream. With
+                // no marker anywhere the caller returns the
+                // original byte-exact.
+                out.push_str(prefix);
+                out.push(' ');
+                i = value_at;
+                handled = true;
+                break;
+            }
+            // Preserve the original key spelling when the
+            // redactor already judges it as one token
+            // (`p@ssword=` stays `p@ssword=[redacted]`);
+            // separator-split and marker spellings
+            // canonicalize, since their split form is the
+            // shield being removed.
+            let key_span = &chars[i..ends[prefix_len - 1]];
+            if !matches!(prefix, "bearer" | "basic")
+                && key_span.iter().all(|ch| {
+                    ch.is_alphanumeric() || matches!(ch, '@' | '$' | '!' | '-' | '_' | '.')
+                })
+            {
+                out.extend(key_span);
+            } else {
+                out.push_str(prefix);
+            }
+            out.push('=');
+            i = value_at;
+            handled = true;
+            break;
+        }
+        if !handled {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn redact_credentials(text: &str) -> String {
     redact_credentials_window(text, false).0
 }
@@ -1061,7 +1706,7 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
         "[redacted]",
         "<redacted>",
     ];
-    let copy = decode_judgement(text);
+    let copy = generative_credential_shield(&decode_judgement(text));
     let is_delim = |c: char| {
         c.is_whitespace()
             || is_encoded_sentinel(c)
@@ -1421,7 +2066,7 @@ fn redact_credentials_window(text: &str, window_truncated: bool) -> (String, boo
         out.push_str(first);
         rest = &rest[first_end..];
     }
-    if out == copy && !authority_straddle {
+    if !out.contains("[redacted]") && !authority_straddle {
         // Nothing credential-shaped: the original spelling,
         // encoding, and unicode stay byte-exact.
         (text.to_string(), false)
@@ -5110,6 +5755,78 @@ mod hardening_tests {
             "passage*west",
             "keyboard*layout",
             "password*policy",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!contains_credential_material(benign), "{benign:?}");
+        }
+        // Generative depth / dropped bounds / separator-split
+        // key-marker / spaced entity / marker shield / leet
+        // marker: one judgement however encoded or split,
+        // short and cap-straddling, benign twins exact.
+        for shape in [
+            format!("password&{}ast;hunter2zz", "amp;".repeat(16)),
+            format!("password&{}ast;hunter2zz", "amp;".repeat(17)),
+            format!("bearer&{}ast;hunter2zz", "amp;".repeat(17)),
+            format!(
+                "token&{}sol;hunter2zz{}",
+                "amp;".repeat(20),
+                "x".repeat(2000)
+            ),
+            format!("pass{}word&ast;hunter2zz", "\u{200b}".repeat(200)),
+            format!("pass{}word&ast;hunter2zz", "\u{00a0}".repeat(200)),
+            format!("password{}&ast;hunter2zz", "\u{200b}".repeat(200)),
+            format!(
+                "pass{}word&ast;hunter2zz{}",
+                "\u{200b}".repeat(200),
+                "x".repeat(2000)
+            ),
+            "pass&ast;word&ast;hunter2zz".to_string(),
+            "pass&sol;word&ast;hunter2zz".to_string(),
+            "pass\\word&ast;hunter2zz".to_string(),
+            "pass|word&ast;hunter2zz".to_string(),
+            "pass#word&ast;hunter2zz".to_string(),
+            "pass~word&ast;hunter2zz".to_string(),
+            "bea&ast;rer&ast;hunter2zz".to_string(),
+            "bea&ast;rer hunter2zz".to_string(),
+            "pass/word=hunter2zz".to_string(),
+            "pass\u{0301}word&ast;hunter2zz".to_string(),
+            "pass\u{0301}word=hunter2zz".to_string(),
+            "password &ast;hunter2zz".to_string(),
+            "password &ast; hunter2zz".to_string(),
+            "bearer &ast; hunter2zz".to_string(),
+            "pa$$word &ast; hunter2zz".to_string(),
+            "bearer<redacted>hunter2zz".to_string(),
+            "bearer <redacted>hunter2zz".to_string(),
+            "bearer&ast;<redacted> hunter2zz".to_string(),
+            format!("bearer<redacted>hunter2zz{}", "x".repeat(2000)),
+            "b3arer&ast;hunter2zz".to_string(),
+            "b34rer&ast;hunter2zz".to_string(),
+            "b3arer hunter2zz".to_string(),
+            "b3arer=hunter2zz".to_string(),
+            format!("password&{}ast;hunter2zz", "amp;".repeat(40)),
+            "password&#38;#38;#42;hunter2zz".to_string(),
+            "password%25252Ahunter2zz".to_string(),
+            "bearer[redacted]hunter2zz".to_string(),
+            "bea|rer|hunter2zz".to_string(),
+            "pass word&ast;hunter2zz".to_string(),
+            "api key&ast;hunter2zz".to_string(),
+        ] {
+            assert!(!bounded_echo(&shape).contains("hunter"), "{shape:.60}");
+            assert!(
+                !bounded_render(&shape, 64).contains("hunter"),
+                "{shape:.60}"
+            );
+            assert!(contains_credential_material(&shape), "{shape:.60}");
+        }
+        for benign in [
+            "password &ast; policy",
+            "password*true",
+            "password&ast;true",
+            "password&ast;policy",
+            "passage&ast;west",
+            "secretary&ast;west",
+            "keyboard&ast;west",
+            "require-password&ast;true",
         ] {
             assert_eq!(bounded_echo(benign), benign, "{benign:?}");
             assert!(!contains_credential_material(benign), "{benign:?}");
