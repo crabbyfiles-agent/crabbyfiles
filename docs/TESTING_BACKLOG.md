@@ -12,6 +12,31 @@ item above each leg stays unchecked verbatim: its real-host
 (real Windows/macOS/hardware/session/LAN/screen-reader) remainder
 is still owed and is not claimed by the leg.
 
+## Explorer WebP/GIF tag editing (2027-01-01)
+
+Owner: chief lane (Explorer). Offline unit tests cover the
+core WebP/GIF tag editors (round-trip edit/read/strip,
+simple-to-extended WebP conversion, animated WebP/GIF,
+byte-exact unknown chunks/blocks, truncation/mutation
+sweeps). Still owed on real files/hosts:
+
+- [ ] Real-encoder corpus: libwebp `cwebp`/`webpinfo`,
+      ImageMagick and ExifTool-written WebP (simple,
+      lossless-with-alpha, animated, EXIF/XMP/ICC) and GIF
+      (animated, comment, XMP, ICC) files read, edited and
+      stripped, then re-opened in the encoder/viewer that
+      wrote them.
+- [ ] Windows Explorer Details pane: Title/Artist/Year/
+      Comment set in Crabby on WebP and GIF show in
+      Explorer (and vice versa), including a simple WebP
+      converted to extended form.
+- [ ] macOS Finder / Preview: edited WebP and GIF open,
+      animation intact, metadata shown where Finder
+      surfaces it.
+- [ ] Live UI: Properties dialog tag edit + remove-
+      properties strip on WebP/GIF in Light/Dark/Glass,
+      batch edit over a mixed selection.
+
 ## Explorer Send-to (2026-12-31)
 
 Owner: chief lane (Explorer). Offline unit tests cover the core planner/executor (copy,
@@ -346,6 +371,21 @@ is not lost while they wait.
 - [ ] Live Properties dialog proof (Light/Dark/Glass) editing
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
+
+## Explorer ASF/WMA/WMV tag editing owed (2027-01-02, chief lane)
+- [ ] Real producer corpus: Windows Media Player/Encoder
+      WMA/WMV files (WM/Picture cover art, Metadata Library
+      records, markers/script commands, padding shapes),
+      ffmpeg ASF-muxer files (lowercase attribute names),
+      and DRM-protected/signed ASF samples (must refuse
+      rewrites untouched); edit/strip all eight Details
+      fields, verify playback/seeking and tag round-trip in
+      Windows Explorer, ffprobe/VLC and an independent
+      reader (exiftool), media packet bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a WMA file's and a WMV file's Details fields
+      and comments-only/all-tags strip, on Linux VM and
+      real Windows/macOS hardware.
 
 ## Explorer TIFF + SVG tag editing owed (2027-01-02, chief lane)
 - [ ] Real producer corpus: scanner/camera/Photoshop TIFF

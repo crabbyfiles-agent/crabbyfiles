@@ -8,6 +8,95 @@ Calculator, Clock, Clipboard), depth-first per project direction
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Files/WebP + GIF tag editing (2027-01-01, chief lane)
+
+- Closed: WebP (RIFF/WEBP) and GIF87a/89a files had no
+  editable metadata — `read_tags`/`edit_tags`/
+  `strip_metadata` refused both and preview showed
+  dimensions only, while JPEG/PNG/MP4/WAV were editable.
+  Core `webp_gif_tags` now reads/edits/batch-edits/strips
+  WebP `EXIF` (JPEG TIFF mapping) + `XMP ` chunks and GIF
+  comment + XMP application extensions through the
+  existing dispatch (Properties dialog + agent
+  `files.properties`, no catalog change), and preview
+  `webp_metadata`/`gif_metadata` surface the fields.
+  Simple WebP converts to `VP8X` extended form when
+  metadata is created; containers stay in sync; unknown
+  chunks/blocks, animation and trailing bytes are
+  byte-exact. VM tests only.
+- Still open: metadata inside a WebP `ANMF` frame payload
+  is not claimed (alpha evidence inside `ANMF` is read for
+  the `VP8X` flag); a WebP `VP8X` shell is kept (flags
+  recomputed) after the last metadata chunk is removed
+  rather than downgrading to simple format; EXIF chunks
+  past 16 MiB and XMP packets past 4 MiB refuse rewrites
+  by name (EXIF/all-tags strip still removes them);
+  Track totals (`N/M`) and Track past u32 refuse in both
+  formats; values past the 4096-char read cap seed XMP in
+  capped form while the source EXIF/comment stays
+  byte-exact; corrupt
+  EXIF blocks EXIF-field edits and comments strip by name
+  (container strip still works); no real-encoder corpus
+  (libwebp/ImageMagick/ExifTool files), Windows
+  Explorer/Finder, or live-UI proof yet
+  (TESTING_BACKLOG).
+## Files/ASF-WMA-WMV embedded-metadata editing (2027-01-02, chief lane)
+
+- Closed: ASF/WMA/WMV files had no editable metadata —
+  `read_tags`/`edit_tags`/`strip_metadata` returned
+  Unsupported for the ASF Header Object GUID and preview
+  showed nothing, while every other Windows-native media
+  family (MP4/AVI/WAV) was editable. Core `asf_tags` now
+  reads/edits/batch-edits/strips all eight Details fields
+  through the existing dispatch: Title/Artist/Comment in
+  the Content Description object (copyright/rating
+  preserved byte-exact), Album/Year/Track/Genre/Composer
+  as canonical `WM/*` Extended Content Description
+  attributes (string and numeric spellings read), with
+  `WM/AlbumArtist` Artist fallback (kept on set, dropped
+  on remove), legacy zero-based `WM/Track` read as
+  track+1, `WM/GenreID` and plain-name aliases
+  (`album`/`date`/`Author`/...) read as fallbacks and
+  dropped on edit, and whole-file (stream 0) Metadata /
+  Metadata Library copies of edited fields dropped so no
+  stale copy shadows the new value. Rewrites rebuild only
+  the Header Object: Padding absorbs the size delta when
+  it can (payload zeroed every rewrite), otherwise the
+  header grows/shrinks and the File Properties size field
+  is patched; per-stream records, unknown objects/records
+  (incl. `WM/Picture`), and data/index/trailer bytes are
+  byte-exact. Strip: all-tags removes Content
+  Description, Extended Content Description, Metadata,
+  Metadata Library, Content Branding, Script Command and
+  Marker objects from either child list and zeroes
+  padding; comments clears the
+  description plus comment-named records; EXIF drops
+  `WM/Picture`. Preview `asf_metadata` surfaces stream
+  kind, duration, channels/sample rate or dimensions,
+  max bitrate and the tag fields; the preview handler
+  routes ASF by stream type (audio/video), not extension.
+  VM tests only.
+- Still open: Digital-Signature, DRM-encrypted
+  (Content/Extended/Advanced Content Encryption),
+  broadcast, duplicate Content Description / Extended
+  Content Description / File Properties / Header
+  Extension, declared-size-mismatch, missing/truncated
+  Data Object, malformed tag-object (counts/lengths/
+  trailing bytes), nested Header Extension,
+  non-canonical tag-object placement (all-tags strip drops
+  those copies instead) and Marker-plus-header-resize
+  files refuse rewrites by name (reads still work, first
+  duplicate wins); a header shrink remainder under 24
+  bytes cannot be re-padded, so the header shrinks by
+  that remainder; Extended Stream Properties stream names
+  and the Codec List survive all-tags strip (structural);
+  Content Branding survives EXIF strip (only
+  `WM/Picture` is dropped there); ASF preview tag fields
+  need the tag objects inside the preview head; no real
+  producer corpus (Windows Media Player/Encoder, ffmpeg
+  ASF muxer, DRM/signed samples), Windows Explorer/
+  Finder, or live-UI proof yet (TESTING_BACKLOG).
+
 ## Files/TIFF + SVG embedded-metadata editing (2027-01-02, chief lane)
 
 - Closed: standalone TIFF and SVG files had no editable
@@ -57,6 +146,7 @@ nothing here claims real-Windows/Mac proof.
   preview head; no real producer corpus (scanner/camera/
   Photoshop TIFF, Inkscape/Illustrator/Figma SVG), Windows
   Explorer/Finder, or live-UI proof yet (TESTING_BACKLOG).
+
 ## Files/AIFF-AIFC + AVI embedded-metadata editing (2027-01-01, chief lane)
 
 - Closed: AIFF/AIFC and AVI files had no editable metadata —
