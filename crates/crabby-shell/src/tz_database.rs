@@ -2126,3 +2126,429 @@ mod path_echo_pin_tests {
         assert!(row.contains("\"/tmp\""), "{row}");
     }
 }
+
+// ------------------------------------------------- local-time + year digest
+//
+// Two more pure planners over a parsed zone. The local
+// wall-time resolver classifies a typed local time as
+// unique, ambiguous (fall-back repeats it), or nonexistent
+// (spring-forward skips it) before a calendar/alarm surface
+// commits to an instant; the year digest summarises one
+// calendar year of clock changes for a clock settings
+// surface. Both are bounded: candidate offsets come from a
+// capped type scan, the forecast cap bounds transitions,
+// and abbreviations are capped before they leave.
+
+/// Most type records scanned for candidate offsets when
+/// resolving a local wall time (real zones: under a dozen).
+pub const MAX_LOCAL_TIME_CANDIDATE_TYPES: usize = 128;
+/// Most candidate instants one resolution returns.
+pub const MAX_LOCAL_TIME_CANDIDATES: usize = 4;
+/// Years a year digest accepts, inclusive.
+pub const MIN_ZONE_DIGEST_YEAR: i64 = 1970;
+pub const MAX_ZONE_DIGEST_YEAR: i64 = 2200;
+/// Most distinct abbreviations a year digest lists.
+pub const MAX_ZONE_DIGEST_ABBREVIATIONS: usize = 8;
+
+/// How a local wall time maps to real instants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTimeKind {
+    /// Exactly one instant has this wall time.
+    Unique,
+    /// The wall time repeats (clocks fell back).
+    Ambiguous,
+    /// The wall time never occurs (clocks sprang forward),
+    /// or no candidate offset could prove it occurs.
+    Gap,
+}
+
+impl LocalTimeKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            LocalTimeKind::Unique => "unique",
+            LocalTimeKind::Ambiguous => "ambiguous",
+            LocalTimeKind::Gap => "gap",
+        }
+    }
+}
+
+/// One instant a wall time may mean.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalTimeCandidate {
+    pub epoch_secs: i64,
+    pub offset_secs: i64,
+    pub is_dst: bool,
+    /// Abbreviation in effect, capped; from the zone file.
+    pub abbreviation: String,
+}
+
+/// Classification of one local wall time. `wall_epoch_secs`
+/// is the wall time expressed as if it were UTC epoch
+/// seconds (the usual naive-local encoding). Candidates
+/// are soonest first; a `Gap` names the spring-forward
+/// transition that skips the wall time when one is found
+/// nearby, so the UI can offer the first valid time after
+/// it instead of silently shifting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalTimeResolution {
+    pub kind: LocalTimeKind,
+    pub wall_epoch_secs: i64,
+    pub candidates: Vec<LocalTimeCandidate>,
+    pub gap_transition_epoch: Option<i64>,
+    /// A cap was hit (type scan or candidate list), so a
+    /// `Gap` verdict is "unproven", not proven nonexistent.
+    pub truncated: bool,
+}
+
+impl LocalTimeResolution {
+    pub fn summary(&self) -> String {
+        format!(
+            "local time {}: {} candidate instant(s){}",
+            self.kind.id(),
+            self.candidates.len(),
+            if self.truncated { ", truncated" } else { "" }
+        )
+    }
+}
+
+impl TzDatabase {
+    /// Resolve a local wall time to the instant(s) it can
+    /// mean in this zone. Every offset the zone can take
+    /// (type table, capped, plus footer standard/DST) is
+    /// tried and verified against `offset_at`, so a
+    /// candidate is only returned when it truly displays
+    /// as the requested wall time. Pure and bounded.
+    pub fn resolve_local_wall_time(&self, wall_epoch_secs: i64) -> LocalTimeResolution {
+        let mut offsets: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        let mut truncated = self.types.len() > MAX_LOCAL_TIME_CANDIDATE_TYPES;
+        for ty in self.types.iter().take(MAX_LOCAL_TIME_CANDIDATE_TYPES) {
+            offsets.insert(ty.offset);
+        }
+        if let Some(footer) = &self.footer {
+            offsets.insert(footer.std_offset);
+            if let Some(dst) = &footer.dst {
+                offsets.insert(dst.offset);
+            }
+        }
+        let mut candidates: Vec<LocalTimeCandidate> = Vec::new();
+        for offset in offsets {
+            let Some(epoch_secs) = wall_epoch_secs.checked_sub(offset) else {
+                continue;
+            };
+            if self.offset_at(epoch_secs) != offset {
+                continue;
+            }
+            if candidates.iter().any(|c| c.epoch_secs == epoch_secs) {
+                continue;
+            }
+            if candidates.len() >= MAX_LOCAL_TIME_CANDIDATES {
+                truncated = true;
+                continue;
+            }
+            candidates.push(LocalTimeCandidate {
+                epoch_secs,
+                offset_secs: offset,
+                is_dst: self.is_dst_at(epoch_secs),
+                abbreviation: self.abbreviation_at(epoch_secs).chars().take(16).collect(),
+            });
+        }
+        candidates.sort_by_key(|c| c.epoch_secs);
+        let kind = match candidates.len() {
+            0 => LocalTimeKind::Gap,
+            1 => LocalTimeKind::Unique,
+            _ => LocalTimeKind::Ambiguous,
+        };
+        // For a gap, name the nearby spring-forward that
+        // skips this wall time when the forecast finds one:
+        // wall times in [at+before, at+after) never occur.
+        let gap_transition_epoch = if kind == LocalTimeKind::Gap {
+            self.upcoming_transitions(wall_epoch_secs.saturating_sub(2 * 86_400), 4)
+                .into_iter()
+                .find(|t| {
+                    t.shift_secs() > 0
+                        && wall_epoch_secs >= t.at_epoch.saturating_add(t.offset_before_secs)
+                        && wall_epoch_secs < t.at_epoch.saturating_add(t.offset_after_secs)
+                })
+                .map(|t| t.at_epoch)
+        } else {
+            None
+        };
+        LocalTimeResolution {
+            kind,
+            wall_epoch_secs,
+            candidates,
+            gap_transition_epoch,
+            truncated,
+        }
+    }
+
+    /// Summarise this zone's clock behaviour over one
+    /// calendar year (UTC year bounds): how many changes,
+    /// which way, how long DST/standard time lasted, and
+    /// the offset range. `None` outside
+    /// `MIN_ZONE_DIGEST_YEAR..=MAX_ZONE_DIGEST_YEAR`.
+    /// Transitions come from the capped forecast, so a
+    /// forged zone with more changes than the forecast
+    /// cap reports `truncated` and its durations cover
+    /// only the segments the forecast proved.
+    pub fn zone_year_digest(&self, year: i64) -> Option<ZoneYearDigest> {
+        if !(MIN_ZONE_DIGEST_YEAR..=MAX_ZONE_DIGEST_YEAR).contains(&year) {
+            return None;
+        }
+        let start = days_from_civil(year, 1, 1).saturating_mul(86_400);
+        let end = days_from_civil(year + 1, 1, 1).saturating_mul(86_400);
+        let forecast = self.upcoming_transitions(start.saturating_sub(1), MAX_TRANSITION_FORECAST);
+        let truncated = forecast.len() >= MAX_TRANSITION_FORECAST
+            && forecast
+                .last()
+                .is_some_and(|t| t.at_epoch < end.saturating_sub(86_400));
+        let transitions: Vec<&TzTransition> = forecast
+            .iter()
+            .filter(|t| t.at_epoch >= start && t.at_epoch < end)
+            .collect();
+
+        let mut digest = ZoneYearDigest {
+            year,
+            transition_count: transitions.len(),
+            spring_forward_count: 0,
+            fall_back_count: 0,
+            net_shift_secs: 0,
+            dst_secs: 0,
+            standard_secs: 0,
+            min_offset_secs: i64::MAX,
+            max_offset_secs: i64::MIN,
+            distinct_offsets: 0,
+            abbreviations: Vec::new(),
+            truncated,
+        };
+        for t in &transitions {
+            match t.shift_secs().cmp(&0) {
+                std::cmp::Ordering::Greater => digest.spring_forward_count += 1,
+                std::cmp::Ordering::Less => digest.fall_back_count += 1,
+                std::cmp::Ordering::Equal => {}
+            }
+            digest.net_shift_secs = digest.net_shift_secs.saturating_add(t.shift_secs());
+        }
+
+        // Walk segments between proven boundaries; each
+        // segment's offset/DST state is sampled at its
+        // first instant, exactly as `offset_at` resolves.
+        let mut boundaries: Vec<i64> = Vec::with_capacity(transitions.len() + 2);
+        boundaries.push(start);
+        boundaries.extend(transitions.iter().map(|t| t.at_epoch));
+        boundaries.push(end);
+        let mut seen_offsets: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        for pair in boundaries.windows(2) {
+            let (seg_start, seg_end) = (pair[0], pair[1]);
+            if seg_end <= seg_start {
+                continue;
+            }
+            let offset = self.offset_at(seg_start);
+            seen_offsets.insert(offset);
+            digest.min_offset_secs = digest.min_offset_secs.min(offset);
+            digest.max_offset_secs = digest.max_offset_secs.max(offset);
+            let duration = seg_end.saturating_sub(seg_start);
+            if self.is_dst_at(seg_start) {
+                digest.dst_secs = digest.dst_secs.saturating_add(duration);
+            } else {
+                digest.standard_secs = digest.standard_secs.saturating_add(duration);
+            }
+            let abbrev: String = self.abbreviation_at(seg_start).chars().take(16).collect();
+            if !abbrev.is_empty()
+                && digest.abbreviations.len() < MAX_ZONE_DIGEST_ABBREVIATIONS
+                && !digest.abbreviations.contains(&abbrev)
+            {
+                digest.abbreviations.push(abbrev);
+            }
+        }
+        digest.distinct_offsets = seen_offsets.len();
+        if digest.min_offset_secs == i64::MAX {
+            // No segment walked (cannot happen for a valid
+            // year); report the start offset honestly.
+            let offset = self.offset_at(start);
+            digest.min_offset_secs = offset;
+            digest.max_offset_secs = offset;
+            digest.distinct_offsets = 1;
+        }
+        Some(digest)
+    }
+}
+
+/// One calendar year of a zone's clock behaviour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneYearDigest {
+    pub year: i64,
+    pub transition_count: usize,
+    pub spring_forward_count: usize,
+    pub fall_back_count: usize,
+    /// Sum of signed shifts; 0 for a normal DST year.
+    pub net_shift_secs: i64,
+    pub dst_secs: i64,
+    pub standard_secs: i64,
+    pub min_offset_secs: i64,
+    pub max_offset_secs: i64,
+    pub distinct_offsets: usize,
+    /// Distinct abbreviations seen, capped, in first-seen
+    /// order.
+    pub abbreviations: Vec<String>,
+    pub truncated: bool,
+}
+
+impl ZoneYearDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "zone year {}: {} clock change(s) ({} forward, {} back), \
+             {} day(s) on DST{}",
+            self.year,
+            self.transition_count,
+            self.spring_forward_count,
+            self.fall_back_count,
+            self.dst_secs / 86_400,
+            if self.truncated { ", truncated" } else { "" }
+        )
+    }
+}
+
+#[cfg(test)]
+mod local_time_year_digest_tests {
+    use super::*;
+
+    /// Minimal v1 tzfile builder, mirroring the forecast
+    /// fixture style: types + transitions, no footer.
+    fn zone(types: &[(i32, u8, &'static str)], transitions: &[(i64, u8)]) -> TzDatabase {
+        let mut pool: Vec<u8> = Vec::new();
+        let mut offsets = Vec::new();
+        for (_, _, abbrev) in types {
+            offsets.push(pool.len() as u8);
+            pool.extend_from_slice(abbrev.as_bytes());
+            pool.push(0);
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(b"TZif");
+        b.push(0);
+        b.extend_from_slice(&[0u8; 15]);
+        for count in [
+            0u32,
+            0,
+            0,
+            transitions.len() as u32,
+            types.len() as u32,
+            pool.len() as u32,
+        ] {
+            b.extend_from_slice(&count.to_be_bytes());
+        }
+        for (at, _) in transitions {
+            b.extend_from_slice(&(*at as i32).to_be_bytes());
+        }
+        for (_, idx) in transitions {
+            b.push(*idx);
+        }
+        for (i, (offset, is_dst, _)) in types.iter().enumerate() {
+            b.extend_from_slice(&offset.to_be_bytes());
+            b.push(*is_dst);
+            b.push(offsets[i]);
+        }
+        b.extend_from_slice(&pool);
+        TzDatabase::parse(&b).unwrap()
+    }
+
+    // 2026-03-08T07:00Z spring forward, 2026-11-01T06:00Z
+    // fall back, and a January instant, as in the forecast
+    // tests.
+    const SPRING: i64 = 1_772_953_200;
+    const FALL: i64 = 1_793_512_800;
+    const JAN: i64 = 1_768_478_400;
+    const EST: i64 = -5 * 3600;
+    const EDT: i64 = -4 * 3600;
+
+    fn new_york() -> TzDatabase {
+        zone(
+            &[(EST as i32, 0, "EST"), (EDT as i32, 1, "EDT")],
+            &[(SPRING, 1), (FALL, 0)],
+        )
+    }
+
+    #[test]
+    fn local_wall_time_unique_ambiguous_and_gap() {
+        let db = new_york();
+        // Winter wall time occurs once, at the EST instant.
+        let unique = db.resolve_local_wall_time(JAN + EST);
+        assert_eq!(unique.kind, LocalTimeKind::Unique);
+        assert_eq!(unique.candidates.len(), 1);
+        assert_eq!(unique.candidates[0].epoch_secs, JAN);
+        assert_eq!(unique.candidates[0].abbreviation, "EST");
+        assert!(!unique.candidates[0].is_dst);
+        // 01:30 on fall-back day occurs twice, EDT then EST.
+        let wall_ambiguous = FALL - 1800 + EDT;
+        let ambiguous = db.resolve_local_wall_time(wall_ambiguous);
+        assert_eq!(ambiguous.kind, LocalTimeKind::Ambiguous);
+        assert_eq!(
+            ambiguous
+                .candidates
+                .iter()
+                .map(|c| c.epoch_secs)
+                .collect::<Vec<_>>(),
+            vec![FALL - 1800, FALL + 1800]
+        );
+        assert!(ambiguous.candidates[0].is_dst);
+        assert!(!ambiguous.candidates[1].is_dst);
+        // 02:30 on spring-forward day never occurs.
+        let wall_gap = SPRING + EST + 1800;
+        let gap = db.resolve_local_wall_time(wall_gap);
+        assert_eq!(gap.kind, LocalTimeKind::Gap);
+        assert!(gap.candidates.is_empty());
+        assert_eq!(gap.gap_transition_epoch, Some(SPRING));
+        assert!(gap.summary().contains("gap"));
+    }
+
+    #[test]
+    fn local_wall_time_fixed_zone_and_extremes() {
+        let db = zone(&[(5 * 3600 + 1800, 0, "IST")], &[]);
+        let resolved = db.resolve_local_wall_time(JAN);
+        assert_eq!(resolved.kind, LocalTimeKind::Unique);
+        assert_eq!(resolved.candidates[0].epoch_secs, JAN - 19_800);
+        assert_eq!(resolved.candidates[0].offset_secs, 19_800);
+        // Extreme wall times never panic or wrap.
+        for wall in [i64::MIN, i64::MAX] {
+            let r = db.resolve_local_wall_time(wall);
+            assert!(r.candidates.len() <= MAX_LOCAL_TIME_CANDIDATES);
+        }
+    }
+
+    #[test]
+    fn zone_year_digest_counts_dst_year() {
+        let db = new_york();
+        let digest = db.zone_year_digest(2026).unwrap();
+        assert_eq!(digest.transition_count, 2);
+        assert_eq!(
+            (digest.spring_forward_count, digest.fall_back_count),
+            (1, 1)
+        );
+        assert_eq!(digest.net_shift_secs, 0);
+        assert_eq!((digest.min_offset_secs, digest.max_offset_secs), (EST, EDT));
+        assert_eq!(digest.distinct_offsets, 2);
+        assert_eq!(digest.abbreviations, vec!["EST", "EDT"]);
+        // DST runs spring to fall; the year is fully split.
+        assert_eq!(digest.dst_secs, FALL - SPRING);
+        assert_eq!(digest.dst_secs + digest.standard_secs, 365 * 86_400);
+        assert!(!digest.truncated);
+        assert!(digest.summary().contains("2 clock change(s)"));
+        // A year with no table transitions is all standard.
+        let quiet = db.zone_year_digest(2027).unwrap();
+        assert_eq!(quiet.transition_count, 0);
+        assert_eq!(quiet.dst_secs, 0);
+    }
+
+    #[test]
+    fn zone_year_digest_bounds_and_fixed_zone() {
+        let db = zone(&[(3600, 0, "CET")], &[]);
+        assert!(db.zone_year_digest(MIN_ZONE_DIGEST_YEAR - 1).is_none());
+        assert!(db.zone_year_digest(MAX_ZONE_DIGEST_YEAR + 1).is_none());
+        assert!(db.zone_year_digest(i64::MIN).is_none());
+        let digest = db.zone_year_digest(2024).unwrap(); // leap year
+        assert_eq!(digest.transition_count, 0);
+        assert_eq!(digest.standard_secs, 366 * 86_400);
+        assert_eq!(digest.distinct_offsets, 1);
+        assert_eq!(digest.abbreviations, vec!["CET"]);
+    }
+}

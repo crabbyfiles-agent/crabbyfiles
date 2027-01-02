@@ -11,8 +11,9 @@
 //!   export format) and `load_config_value` reads it back, so
 //!   other Crabby components consume plain config values
 //!   without depending on the editor model. Protected
-//!   (`system.`/`security.`/`agent.permissions`) entries are
-//!   never materialized — they belong to their own pages.
+//!   (`system.`/`security.`/`agent.permissions`), reserved,
+//!   and credential-shaped entries are never materialized —
+//!   they belong to their own pages or to no plain consumer.
 //! * **Power Plans** writes the active plan's effective
 //!   timeouts to `<config home>/crabby/power-plan.txt`;
 //!   `effective_timeouts_now` is the read side for an idle
@@ -21,6 +22,8 @@
 //! * **Explorer Options** is consumed through
 //!   `explorer_view_defaults`, which merges the option toggles
 //!   with per-folder view memory for the shell's file views.
+//!   Corrupt explorer state reads as the restrictive posture,
+//!   never the permissive defaults.
 //! * **Character Map** syncs a non-empty copy buffer to a
 //!   0600 clipboard seam file (`clipboard-copy.txt`) that a
 //!   clipboard bridge can pick up; the system clipboard itself
@@ -68,20 +71,6 @@ use crate::settings_applet_backends::{
     SyncReport,
 };
 
-/// Canonical state only when present *and* fully understood
-/// (zero skipped lines). Missing, corrupt, and partially
-/// corrupt all read as `None` here; safety gates below match
-/// on `load_state` directly so corrupt fails closed instead
-/// of collapsing into "unconfigured".
-fn clean_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
-    match load_state(roots, module) {
-        StateLoad::Present {
-            canonical,
-            skipped: 0,
-        } => Some(canonical),
-        _ => None,
-    }
-}
 use crate::{
     settings_charmap, settings_config_editor, settings_explorer_options, settings_family,
     settings_policy, settings_power_plans,
@@ -91,10 +80,459 @@ fn crabby_dir(roots: &BackendRoots) -> PathBuf {
     roots.config_home.join("crabby")
 }
 
+// ------------------------------------------------------------ shared judgement
+//
+// Consumer boundaries judge identities, labels, and config
+// keys folded (case, separators, fullwidth/circled forms,
+// combining marks, invisible/default-ignorable material, and
+// common confusables), but folding only ever restricts: a
+// respelling never grants a policy, a profile, or a config
+// value the exact spelling would not. Rendered strings that
+// reach Debug/error/report/file sinks are bounded, escaped,
+// and credential-redacted; benign in-cap text stays exact.
+
+/// Largest canonical state text this module will judge. The
+/// backend state-file cap is the same bound; every model
+/// parser below is stricter.
+const MAX_CANONICAL_BYTES: usize = 1024 * 1024;
+/// Identity arguments (child, category, app, policy id) past
+/// this many bytes are unjudgeable floods, not identities:
+/// gates fail closed on them instead of scanning padding.
+const MAX_IDENTITY_BYTES: usize = 8192;
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036f}' | '\u{0483}'..='\u{0489}'
+        | '\u{0591}'..='\u{05bd}' | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}' | '\u{0670}'
+        | '\u{06d6}'..='\u{06dc}' | '\u{0e31}'
+        | '\u{0e34}'..='\u{0e3a}' | '\u{0e47}'..='\u{0e4e}'
+        | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+        | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+
+fn is_forbidden_render_char(c: char) -> bool {
+    c.is_control() || settings_family::is_invisible_char(c)
+}
+
+/// One folded identity character, or `None` for material
+/// that drops out of the judgement (invisible, combining,
+/// control, separators, and other punctuation).
+fn fold_identity_char(c: char) -> Option<char> {
+    if is_forbidden_render_char(c) || is_combining_mark(c) {
+        return None;
+    }
+    let mapped = match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{24b6}'..='\u{24cf}' => char::from_u32(c as u32 - 0x24b6 + u32::from(b'a')).unwrap_or(c),
+        '\u{24d0}'..='\u{24e9}' => char::from_u32(c as u32 - 0x24d0 + u32::from(b'a')).unwrap_or(c),
+        // Cyrillic / Greek lookalikes of Latin letters.
+        '\u{0430}' | '\u{03b1}' => 'a',
+        '\u{0435}' | '\u{03b5}' => 'e',
+        '\u{043e}' | '\u{03bf}' => 'o',
+        '\u{0440}' | '\u{03c1}' => 'p',
+        '\u{0441}' => 'c',
+        '\u{0445}' | '\u{03c7}' => 'x',
+        '\u{0443}' => 'y',
+        '\u{0456}' | '\u{0458}' => 'i',
+        '\u{0455}' => 's',
+        '\u{04bb}' | '\u{043d}' => 'h',
+        '\u{043a}' => 'k',
+        '\u{043c}' => 'm',
+        '\u{0442}' => 't',
+        '\u{0432}' => 'b',
+        '\u{0433}' => 'r',
+        '\u{0434}' => 'd',
+        '\u{0437}' => '3',
+        '\u{043b}' | '\u{043f}' => 'n',
+        '\u{0444}' => 'o',
+        '\u{0446}' => 'u',
+        '\u{0447}' => '4',
+        '\u{0448}' | '\u{0449}' => 'w',
+        '\u{044a}'..='\u{044c}' => 'b',
+        '\u{044d}' => 'e',
+        '\u{044e}' => 'o',
+        '\u{044f}' => 'r',
+        '\u{0410}' => 'a',
+        '\u{0412}' => 'b',
+        '\u{0415}' => 'e',
+        '\u{041a}' => 'k',
+        '\u{041c}' => 'm',
+        '\u{041d}' => 'h',
+        '\u{041e}' => 'o',
+        '\u{0420}' => 'p',
+        '\u{0421}' => 'c',
+        '\u{0422}' => 't',
+        '\u{0425}' => 'x',
+        // Accented Latin folds to its base letter.
+        '\u{00e0}'..='\u{00e5}' | '\u{00c0}'..='\u{00c5}' => 'a',
+        '\u{00e8}'..='\u{00eb}' | '\u{00c8}'..='\u{00cb}' => 'e',
+        '\u{00ec}'..='\u{00ef}' | '\u{00cc}'..='\u{00cf}' => 'i',
+        '\u{00f2}'..='\u{00f6}' | '\u{00d2}'..='\u{00d6}' => 'o',
+        '\u{00f9}'..='\u{00fc}' | '\u{00d9}'..='\u{00dc}' => 'u',
+        '\u{00fd}' | '\u{00ff}' | '\u{00dd}' => 'y',
+        '\u{00f1}' | '\u{00d1}' => 'n',
+        '\u{00e7}' | '\u{00c7}' => 'c',
+        _ => c,
+    };
+    if mapped.is_ascii_alphanumeric() {
+        Some(mapped.to_ascii_lowercase())
+    } else if mapped.is_alphanumeric() && !settings_family::is_invisible_char(mapped) {
+        mapped.to_lowercase().next()
+    } else {
+        None
+    }
+}
+
+/// Folded identity with a cap on the folded output only.
+/// Callers bound the raw input first (see
+/// `MAX_IDENTITY_BYTES`), so invisible padding is scanned
+/// linearly within that budget and never counts toward the
+/// output cap that would shield a respelling.
+fn fold_identity(text: &str, max_out: usize) -> Option<String> {
+    let mut out = String::new();
+    for c in text.chars() {
+        if let Some(mapped) = fold_identity_char(c) {
+            if out.len() >= max_out {
+                return None;
+            }
+            out.push(mapped);
+        }
+    }
+    Some(out)
+}
+
+fn tail_hash(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes
+        .iter()
+        .take(256)
+        .chain(bytes[bytes.len().saturating_sub(256)..].iter())
+    {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Words of a rendered label for credential judgement.
+/// Invisible/combining/control material inside a word does
+/// not split it, so `pass<ZWSP>word` judges as `password`;
+/// fullwidth letters fold. Each word carries its byte span
+/// in the original text.
+fn render_words(text: &str) -> Vec<(String, usize, usize)> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut start = 0usize;
+    let mut end = 0usize;
+    // Bounded scan: rendered sinks show at most a bounded
+    // head, so a credential key past this prefix is never
+    // echoed either; scanning a flood whole would only
+    // serve the flood.
+    for (i, c) in text.char_indices().take_while(|(i, _)| *i < 8192) {
+        let folded = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            _ => c,
+        };
+        if folded.is_ascii_alphanumeric() {
+            if current.is_empty() {
+                start = i;
+            }
+            if current.len() < 128 {
+                current.push(folded.to_ascii_lowercase());
+            }
+            end = i + c.len_utf8();
+        } else if is_forbidden_render_char(c) || is_combining_mark(c) {
+            // Skipped inside a word; a leading run starts none.
+            if !current.is_empty() {
+                end = i + c.len_utf8();
+            }
+        } else if !current.is_empty() {
+            words.push((std::mem::take(&mut current), start, end));
+        }
+        if words.len() > 64 {
+            break;
+        }
+    }
+    if !current.is_empty() {
+        words.push((current, start, end));
+    }
+    words
+}
+
+fn word_base(word: &str) -> &str {
+    let no_digits = word.trim_end_matches(|c: char| c.is_ascii_digit());
+    let base = if no_digits.len() < word.len() && !no_digits.is_empty() {
+        no_digits
+    } else {
+        word
+    };
+    if base.ends_with('s') && !base.ends_with("ss") && base.len() > 1 {
+        &base[..base.len() - 1]
+    } else {
+        base
+    }
+}
+
+const CREDENTIAL_STRONG: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "passkey",
+    "pincode",
+    "otpcode",
+    "authcode",
+    "recoverycode",
+    "credential",
+    "authorization",
+    "secret",
+    "token",
+    "mnemonic",
+    "apikey",
+    "secretkey",
+    "accesskey",
+    "privatekey",
+    "keystore",
+    "keypair",
+    "oauth",
+    "sessionid",
+    "bearer",
+];
+const CREDENTIAL_WEAK: &[&str] = &[
+    "pass", "cookie", "session", "otp", "pin", "pwd", "auth", "key", "mfa", "psk", "totp",
+];
+const CREDENTIAL_TOPIC: &[&str] = &[
+    "policy", "policie", "rule", "count", "menu", "status", "setting", "recipe", "guide", "help",
+    "info", "page", "expiry", "timeout", "limit", "length", "required", "enabled", "visible",
+    "name", "layout", "theme", "flavour", "flavor",
+];
+const CREDENTIAL_MATERIAL: &[&str] = &[
+    "code", "value", "data", "hash", "id", "token", "secret", "key", "phrase", "entry", "field",
+    "header", "salt", "digest", "material",
+];
+const CREDENTIAL_BENIGN_WORDS: &[&str] = &[
+    "secretary",
+    "tokenizer",
+    "tokenize",
+    "tokenization",
+    "monkey",
+    "keyboard",
+    "author",
+    "passage",
+    "barcode",
+    "catchphrase",
+    "hockey",
+    "zipcode",
+];
+
+fn is_strong_credential_word(word: &str) -> bool {
+    let base = word_base(word);
+    if CREDENTIAL_BENIGN_WORDS.contains(&base) {
+        return false;
+    }
+    CREDENTIAL_STRONG.contains(&base)
+        || CREDENTIAL_STRONG
+            .iter()
+            .any(|needle| base.len() > needle.len() && base.ends_with(needle))
+}
+
+/// Redact a credential assignment in rendered text, keeping
+/// the label. Benign labels (`password policy`, `token
+/// count`, `secretary`, `session name`, `key layout`) stay
+/// exact; a credential key followed by a value word (or an
+/// `=`/`:` assignment for weak keys) loses everything after
+/// the key, so a multi-word secret cannot leak its tail.
+fn redact_credentials(text: &str) -> String {
+    let words = render_words(text);
+    for (idx, (word, _, end)) in words.iter().enumerate() {
+        let Some((next, next_start, _)) = words.get(idx + 1) else {
+            continue;
+        };
+        let next_base = word_base(next);
+        if CREDENTIAL_TOPIC.contains(&next_base) {
+            continue;
+        }
+        let separator = &text[*end..*next_start];
+        let assignment = separator.contains('=') || separator.contains(':');
+        let strong = is_strong_credential_word(word);
+        let weak = CREDENTIAL_WEAK.contains(&word_base(word))
+            && (assignment || CREDENTIAL_MATERIAL.contains(&next_base));
+        if strong || weak {
+            let joiner = if separator.contains('=') {
+                "="
+            } else if separator.contains(':') {
+                ":"
+            } else {
+                " "
+            };
+            return format!("{}{joiner}[redacted]", &text[..*end]);
+        }
+    }
+    text.to_string()
+}
+
+/// Bounded rendering for Debug/error/report sinks. Benign
+/// in-cap text is exact; control/invisible material is
+/// escaped, credential assignments are redacted, and
+/// overflow keeps a bounded head plus the true byte length
+/// and a tail hash. Judged from a bounded prefix.
+fn bounded_render(text: &str, max_chars: usize) -> String {
+    let redacted = redact_credentials(text);
+    let clean = !redacted
+        .chars()
+        .take(max_chars + 1)
+        .any(|c| is_forbidden_render_char(c));
+    if clean && redacted.chars().take(max_chars + 1).count() <= max_chars {
+        return redacted;
+    }
+    let head_chars = (max_chars / 2).max(8);
+    let mut head = String::new();
+    let mut shown = 0usize;
+    for c in redacted.chars() {
+        if shown >= head_chars {
+            break;
+        }
+        if is_forbidden_render_char(c) {
+            head.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            head.push(c);
+        }
+        shown += 1;
+    }
+    format!("{head}…({} bytes, {:016x})", text.len(), tail_hash(text))
+}
+
+/// One-line label for a generated file: benign text exact,
+/// anything that could break the line format or spoof a
+/// reader (control, invisible/bidi, `=`) becomes a space,
+/// credential assignments redact, and the result is bounded.
+fn clean_label(text: &str, max_chars: usize) -> String {
+    let redacted = redact_credentials(text);
+    let mut out = String::new();
+    for c in redacted.chars().take(max_chars) {
+        if is_forbidden_render_char(c) || c == '=' {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        "unnamed".to_string()
+    } else {
+        out
+    }
+}
+
 // ------------------------------------------------------------ config editor
 
 pub fn config_tree_file(roots: &BackendRoots) -> PathBuf {
     crabby_dir(roots).join("config-tree.txt")
+}
+
+/// Whether a config entry is credential material that must
+/// never materialize for plain-config consumers or be served
+/// back from the materialized tree. Judged folded: separator
+/// spellings (`api-key`, `api_key`, `pass-word`, `p-a-s-s…`),
+/// plurals, and digit suffixes judge like the plain key, so
+/// respelling only restricts. Benign exact keys stay exact:
+/// a bool carries no secret, topic keys (`password_policy`,
+/// `token_count`, `key_layout`, `session_name`,
+/// `cookie_recipe`, `secretary.name`) are preferences about
+/// credentials rather than credential material, and a number
+/// is only secret-shaped under a code/PIN-style key.
+fn credential_config_entry(path: &str, value: &settings_config_editor::ConfigValue) -> bool {
+    use settings_config_editor::ConfigValue;
+    if matches!(value, ConfigValue::Bool(_)) {
+        return false;
+    }
+    // valid_path bounds the path before this is judged, so
+    // the word scan is bounded too.
+    let words: Vec<&str> = path
+        .split(['.', '-', '_'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let bases: Vec<&str> = words.iter().map(|w| word_base(w)).collect();
+    let last = bases.last().copied().unwrap_or_default();
+    let topic_suffix = CREDENTIAL_TOPIC.contains(&last)
+        && matches!(
+            last,
+            "policy"
+                | "policie"
+                | "rule"
+                | "count"
+                | "status"
+                | "setting"
+                | "expiry"
+                | "timeout"
+                | "limit"
+                | "length"
+                | "required"
+                | "enabled"
+                | "visible"
+        );
+    if topic_suffix {
+        return false;
+    }
+    // Weak/topic pairings that are plain preferences:
+    // `key_layout`, `session_name`, `cookie_recipe`,
+    // `auth_theme`, `secretary.name`.
+    if CREDENTIAL_TOPIC.contains(&last) && !bases.iter().any(|w| is_strong_credential_word(w)) {
+        return false;
+    }
+    if matches!(value, ConfigValue::Number(_)) {
+        return bases.iter().any(|w| {
+            matches!(
+                *w,
+                "pin" | "pwd" | "otp" | "totp" | "passcode" | "pincode" | "authcode" | "otpcode"
+            )
+        }) || (last == "code"
+            && bases
+                .iter()
+                .any(|w| matches!(*w, "auth" | "otp" | "pin" | "recovery")))
+            || CREDENTIAL_STRONG.contains(&last);
+    }
+    // String/list material under a strong key, a glued
+    // compound (`mytoken`, `passwordfield`), or a needle
+    // split across separators (`pass-word`, `api-key`).
+    // Benign words are removed from the folded form first so
+    // `secretary`/`tokenizer` cannot trip the needle scan,
+    // while a real credential word beside them still does.
+    let mut folded: String = words.concat();
+    // A public key is publishable material, not a secret.
+    folded = folded.replace("publickey", "");
+    for benign in CREDENTIAL_BENIGN_WORDS {
+        folded = folded.replace(benign, "");
+    }
+    if CREDENTIAL_STRONG
+        .iter()
+        .any(|needle| folded.contains(needle))
+    {
+        return true;
+    }
+    // Weak keys are material when they end the path
+    // (`wifi.key`, `shell.session`), name material
+    // (`auth.code`, `key.value`), or are code/PIN-style
+    // anywhere (`accounts.pin`, `wifi.psk`).
+    for (idx, word) in bases.iter().enumerate() {
+        if !CREDENTIAL_WEAK.contains(word) {
+            continue;
+        }
+        if matches!(*word, "pin" | "pwd" | "otp" | "totp" | "psk" | "mfa") {
+            return true;
+        }
+        if *word == "key" && idx > 0 && bases[idx - 1] == "public" {
+            continue;
+        }
+        match bases.get(idx + 1) {
+            None => return true,
+            Some(next) if CREDENTIAL_MATERIAL.contains(next) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn sync_config_editor(
@@ -102,27 +540,64 @@ fn sync_config_editor(
     canonical: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
-    let settings = settings_config_editor::ConfigEditorSettings::from_text(canonical);
+    // Counted parse: partially corrupt canonical text refuses
+    // whole instead of materializing the understood subset
+    // over the previous tree. Protected/reserved lines count
+    // as skipped in the model parser, so they refuse here
+    // too; credential-shaped entries parse clean and are
+    // withheld below, which is what removes a previously
+    // materialized secret on the next sync.
+    let (settings, skipped) =
+        settings_config_editor::ConfigEditorSettings::from_text_counted(canonical)
+            .map_err(|e| bounded_render(&e, 160))?;
+    if skipped > 0 {
+        return Err(format!(
+            "config editor state is partially corrupt ({skipped} dropped line(s)); \
+             materialized config tree not written"
+        ));
+    }
     let mut tree = settings_config_editor::ConfigTree::default();
-    let mut protected = 0usize;
+    let mut withheld = 0usize;
     for (path, value) in &settings.tree.entries {
-        if settings_config_editor::is_protected(path) {
-            protected += 1;
+        if settings_config_editor::is_protected(path)
+            || settings_config_editor::is_reserved(path)
+            || credential_config_entry(path, value)
+        {
+            withheld += 1;
             continue;
         }
         // Entries came through the model parser; set() re-checks
         // path/value rules so a hand-edited state file cannot
         // smuggle an invalid entry into the materialized file.
         if tree.set(path, value.clone()).is_err() {
-            protected += 1;
+            withheld += 1;
         }
+    }
+    let export = tree.export();
+    // Serializer judgement: the export must reparse cleanly
+    // to exactly the entries being materialized, with no
+    // protected/reserved/credential entry reappearing, and
+    // stay inside the model text bound.
+    if export.len() > settings_config_editor::MAX_TEXT_BYTES {
+        return Err("materialized config tree exceeds the config text bound; not written".into());
+    }
+    let (reparsed, reparsed_skipped) = settings_config_editor::ConfigTree::import(&export)
+        .map_err(|e| bounded_render(&e.to_string(), 160))?;
+    if reparsed_skipped > 0
+        || reparsed.entries.len() != tree.entries.len()
+        || reparsed.entries.iter().any(|(path, value)| {
+            settings_config_editor::is_protected(path)
+                || settings_config_editor::is_reserved(path)
+                || credential_config_entry(path, value)
+        })
+    {
+        return Err("materialized config tree did not reparse cleanly; not written".into());
     }
     let path = config_tree_file(roots);
     let mut out = String::from(
         "# Generated by CrabbyFiles Settings (Config Editor).\n\
          # Plain config values other Crabby components may read.\n",
     );
-    let export = tree.export();
     if !export.is_empty() {
         out.push_str(&export);
         out.push('\n');
@@ -133,27 +608,44 @@ fn sync_config_editor(
         "{} config value(s) materialized for consumers",
         tree.entries.len()
     ));
-    if protected > 0 {
+    if withheld > 0 {
         report.notes.push(format!(
-            "{protected} protected/invalid entr{} not materialized",
-            if protected == 1 { "y" } else { "ies" }
+            "{withheld} protected/credential/invalid entr{} not materialized",
+            if withheld == 1 { "y" } else { "ies" }
         ));
     }
     Ok(())
 }
 
 /// Read one materialized config value. Missing/corrupt file or
-/// absent key reads as `None`; protected paths are never
-/// served from here even if a planted file contains them.
+/// absent key reads as `None`; protected, reserved, and
+/// credential-shaped paths are never served from here even if
+/// a planted file contains them. A partially corrupt tree —
+/// a duplicate key in either order, a wrong-typed twin, a
+/// protected/reserved line beside a benign one, or any
+/// credential entry anywhere in the file — serves nothing:
+/// the understood subset of a planted file is not a grant.
 pub fn load_config_value(
     roots: &BackendRoots,
     path: &str,
 ) -> Option<settings_config_editor::ConfigValue> {
-    if settings_config_editor::is_protected(path) || !settings_config_editor::valid_path(path) {
+    if !settings_config_editor::valid_path(path)
+        || settings_config_editor::is_protected(path)
+        || settings_config_editor::is_reserved(path)
+    {
         return None;
     }
     let text = read_bounded_regular(&config_tree_file(roots)).ok()??;
-    let (tree, _) = settings_config_editor::ConfigTree::import(&text).ok()?;
+    let (tree, skipped) = settings_config_editor::ConfigTree::import(&text).ok()?;
+    if skipped > 0
+        || tree.entries.iter().any(|(entry_path, value)| {
+            settings_config_editor::is_protected(entry_path)
+                || settings_config_editor::is_reserved(entry_path)
+                || credential_config_entry(entry_path, value)
+        })
+    {
+        return None;
+    }
     tree.get(path).cloned()
 }
 
@@ -172,43 +664,51 @@ fn sync_power_plans(
     canonical: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
-    let (set, _) =
-        settings_power_plans::PowerPlanSet::from_text(canonical).map_err(|e| format!("{e:?}"))?;
+    // Counted parse: partially corrupt canonical text refuses
+    // whole instead of syncing the understood subset over the
+    // previous plan file. Errors render through Display,
+    // whose identity echoes are bounded, never derived Debug.
+    let (set, skipped) = settings_power_plans::PowerPlanSet::from_text(canonical)
+        .map_err(|e| bounded_render(&e.to_string(), 160))?;
+    if skipped > 0 {
+        return Err(format!(
+            "power plan state is partially corrupt ({skipped} dropped line(s)); \
+             synced plan file not written"
+        ));
+    }
     let Some(plan) = set.active() else {
-        report
-            .notes
-            .push("no active power plan; nothing synced".into());
-        return Ok(());
+        return Err("power plan state has no active plan; synced plan file not written".into());
     };
-    let ac = set
-        .effective_timeouts(settings_power_plans::PowerSource::Ac)
-        .unwrap_or(settings_power_plans::EffectiveTimeouts {
-            display_mins: plan.display_timeout_ac_mins,
-            sleep_mins: plan.sleep_timeout_ac_mins,
-            hibernate_mins: plan.hibernate_timeout_ac_mins,
-        });
-    let dc = set
-        .effective_timeouts(settings_power_plans::PowerSource::Battery)
-        .unwrap_or(settings_power_plans::EffectiveTimeouts {
-            display_mins: plan.display_timeout_dc_mins,
-            sleep_mins: plan.sleep_timeout_dc_mins,
-            hibernate_mins: plan.hibernate_timeout_dc_mins,
-        });
-    // Plan id/name are model-validated; strip anything that
-    // could break the line format anyway.
-    let clean = |s: &str| s.replace(['\n', '\r', '='], " ");
+    plan.validate()
+        .map_err(|e| bounded_render(&e.to_string(), 160))?;
+    // No raw-field fallback: if the validated effective
+    // timeouts cannot be produced, nothing is synced.
+    let (Some(ac), Some(dc)) = (
+        set.effective_timeouts(settings_power_plans::PowerSource::Ac),
+        set.effective_timeouts(settings_power_plans::PowerSource::Battery),
+    ) else {
+        return Err("active power plan did not validate; synced plan file not written".into());
+    };
+    // Plan id/name are model-validated, but the model name
+    // rule still admits invisible/bidi material; the synced
+    // label is cleaned and credential-redacted anyway.
     let mut out = String::from(
         "# Generated by CrabbyFiles Settings (Power Plans).\n\
          # Timeouts in minutes; 0 means never. Read by the shell idle watcher.\n",
     );
-    out.push_str(&format!("plan.id={}\n", clean(&plan.id)));
-    out.push_str(&format!("plan.name={}\n", clean(&plan.name)));
+    out.push_str(&format!("plan.id={}\n", clean_label(&plan.id, 64)));
+    out.push_str(&format!("plan.name={}\n", clean_label(&plan.name, 64)));
     out.push_str(&timeout_line("ac.display_mins", ac.display_mins));
     out.push_str(&timeout_line("ac.sleep_mins", ac.sleep_mins));
     out.push_str(&timeout_line("ac.hibernate_mins", ac.hibernate_mins));
     out.push_str(&timeout_line("dc.display_mins", dc.display_mins));
     out.push_str(&timeout_line("dc.sleep_mins", dc.sleep_mins));
     out.push_str(&timeout_line("dc.hibernate_mins", dc.hibernate_mins));
+    // Serializer judgement: the synced text must reparse
+    // under the strict reader to the same timeouts.
+    if parse_synced_power(&out, true) != Some(ac) || parse_synced_power(&out, false) != Some(dc) {
+        return Err("synced power plan did not reparse cleanly; not written".into());
+    }
     let path = power_plan_file(roots);
     write_atomic_0600(&path, &out)?;
     report.external.push(path);
@@ -220,65 +720,10 @@ fn sync_power_plans(
     Ok(())
 }
 
-/// Effective timeouts for the current power source, from the
-/// synced plan file. Falls back to backend state, then to the
-/// Balanced defaults, so an idle watcher always gets an answer.
-pub fn effective_timeouts_now(
-    roots: &BackendRoots,
+fn timeouts_of(
+    plan: &settings_power_plans::PowerPlan,
     on_ac: bool,
 ) -> settings_power_plans::EffectiveTimeouts {
-    let prefix = if on_ac { "ac" } else { "dc" };
-    if let Ok(Some(text)) = read_bounded_regular(&power_plan_file(roots)) {
-        // The synced file is machine-written with canonical
-        // bounded decimals, each key once. Anything else —
-        // duplicated key, sign/leading-zero/whitespace form, or
-        // a value past the power-plan timeout bound — is not
-        // adopted; fall through to backend state/defaults.
-        let get = |key: &str| -> Option<u32> {
-            let mut values = text
-                .lines()
-                .filter_map(|l| l.split_once('='))
-                .filter(|(k, _)| *k == key)
-                .map(|(_, v)| v);
-            let v = values.next()?;
-            if values.next().is_some() {
-                return None;
-            }
-            if v.is_empty()
-                || !v.bytes().all(|b| b.is_ascii_digit())
-                || (v.len() > 1 && v.starts_with('0'))
-            {
-                return None;
-            }
-            v.parse::<u32>()
-                .ok()
-                .filter(|mins| *mins <= settings_power_plans::MAX_TIMEOUT_MINS)
-        };
-        if let (Some(d), Some(s), Some(h)) = (
-            get(&format!("{prefix}.display_mins")),
-            get(&format!("{prefix}.sleep_mins")),
-            get(&format!("{prefix}.hibernate_mins")),
-        ) {
-            return settings_power_plans::EffectiveTimeouts {
-                display_mins: d,
-                sleep_mins: s,
-                hibernate_mins: h,
-            };
-        }
-    }
-    if let Some(text) = clean_state_text(roots, "power_plans") {
-        if let Ok((set, _)) = settings_power_plans::PowerPlanSet::from_text(&text) {
-            let source = if on_ac {
-                settings_power_plans::PowerSource::Ac
-            } else {
-                settings_power_plans::PowerSource::Battery
-            };
-            if let Some(t) = set.effective_timeouts(source) {
-                return t;
-            }
-        }
-    }
-    let plan = settings_power_plans::PowerPlan::default();
     if on_ac {
         settings_power_plans::EffectiveTimeouts {
             display_mins: plan.display_timeout_ac_mins,
@@ -291,6 +736,174 @@ pub fn effective_timeouts_now(
             sleep_mins: plan.sleep_timeout_dc_mins,
             hibernate_mins: plan.hibernate_timeout_dc_mins,
         }
+    }
+}
+
+/// Strict judgement of the synced plan file. The writer emits
+/// two comment lines and eight keys; a reader-side file may
+/// omit `plan.name` (older seeds do) but every line present
+/// must be a known key exactly once with a canonical value,
+/// each power source present must be complete, timeout
+/// relationships must satisfy the model rule (sleep not
+/// before display, hibernate not before sleep, 0 = never),
+/// and the whole file stays inside a small aggregate bound.
+/// Garbage, duplicates in either order, respelled keys, and
+/// wrong-typed values invalidate the file whole rather than
+/// adopting the understood subset.
+fn parse_synced_power(text: &str, on_ac: bool) -> Option<settings_power_plans::EffectiveTimeouts> {
+    if text.len() > 8192 {
+        return None;
+    }
+    const KEYS: [&str; 8] = [
+        "plan.id",
+        "plan.name",
+        "ac.display_mins",
+        "ac.sleep_mins",
+        "ac.hibernate_mins",
+        "dc.display_mins",
+        "dc.sleep_mins",
+        "dc.hibernate_mins",
+    ];
+    let mut seen: Vec<&str> = Vec::new();
+    let mut values: Vec<(&str, &str)> = Vec::new();
+    let mut lines = 0usize;
+    for raw_line in text.lines() {
+        lines += 1;
+        if lines > 64 {
+            return None;
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with('#') {
+            if line.chars().any(is_forbidden_render_char) {
+                return None;
+            }
+            continue;
+        }
+        let (key, value) = line.split_once('=')?;
+        if !KEYS.contains(&key) || seen.contains(&key) {
+            return None;
+        }
+        seen.push(key);
+        values.push((key, value));
+    }
+    let get = |key: &str| values.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    if let Some(id) = get("plan.id") {
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return None;
+        }
+    }
+    if let Some(name) = get("plan.name") {
+        if name.is_empty()
+            || name.len() > 64
+            || name
+                .chars()
+                .any(|c| is_forbidden_render_char(c) || c == '=')
+            || redact_credentials(name) != name
+        {
+            return None;
+        }
+    }
+    let parse_source = |prefix: &str| -> Option<Option<settings_power_plans::EffectiveTimeouts>> {
+        let mut parsed = [None; 3];
+        for (idx, field) in ["display_mins", "sleep_mins", "hibernate_mins"]
+            .iter()
+            .enumerate()
+        {
+            let key = format!("{prefix}.{field}");
+            if let Some(v) = get(&key) {
+                if v.is_empty()
+                    || !v.bytes().all(|b| b.is_ascii_digit())
+                    || (v.len() > 1 && v.starts_with('0'))
+                {
+                    return None;
+                }
+                parsed[idx] = Some(
+                    v.parse::<u32>()
+                        .ok()
+                        .filter(|mins| *mins <= settings_power_plans::MAX_TIMEOUT_MINS)?,
+                );
+            }
+        }
+        match parsed {
+            [None, None, None] => Some(None),
+            [Some(display_mins), Some(sleep_mins), Some(hibernate_mins)] => {
+                if display_mins != 0 && sleep_mins != 0 && sleep_mins < display_mins {
+                    return None;
+                }
+                if sleep_mins != 0 && hibernate_mins != 0 && hibernate_mins < sleep_mins {
+                    return None;
+                }
+                Some(Some(settings_power_plans::EffectiveTimeouts {
+                    display_mins,
+                    sleep_mins,
+                    hibernate_mins,
+                }))
+            }
+            // A partial source is corrupt, whichever source
+            // was asked for.
+            _ => None,
+        }
+    };
+    let ac = parse_source("ac")?;
+    let dc = parse_source("dc")?;
+    if on_ac {
+        ac
+    } else {
+        dc
+    }
+}
+
+/// Effective timeouts for the current power source, from the
+/// synced plan file. Falls back to clean backend state, then
+/// to the Balanced defaults when nothing was ever configured,
+/// so an idle watcher always gets an answer. Corrupt synced
+/// or backend state instead falls back to the restrictive
+/// Power Saver timeouts: damage must not grant a longer
+/// unlocked display than the saver posture allows.
+pub fn effective_timeouts_now(
+    roots: &BackendRoots,
+    on_ac: bool,
+) -> settings_power_plans::EffectiveTimeouts {
+    let mut corrupt = false;
+    match read_bounded_regular(&power_plan_file(roots)) {
+        Ok(Some(text)) => {
+            if let Some(timeouts) = parse_synced_power(&text, on_ac) {
+                return timeouts;
+            }
+            corrupt = true;
+        }
+        Ok(None) => {}
+        Err(_) => corrupt = true,
+    }
+    match load_state(roots, "power_plans") {
+        StateLoad::Missing => {}
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => {
+            let source = if on_ac {
+                settings_power_plans::PowerSource::Ac
+            } else {
+                settings_power_plans::PowerSource::Battery
+            };
+            if let Ok((set, 0)) = settings_power_plans::PowerPlanSet::from_text(&canonical) {
+                if let Some(t) = set.effective_timeouts(source) {
+                    return t;
+                }
+            }
+            corrupt = true;
+        }
+        StateLoad::Present { .. } | StateLoad::Corrupt(_) => corrupt = true,
+    }
+    if corrupt {
+        timeouts_of(&settings_power_plans::PowerPlan::power_saver(), on_ac)
+    } else {
+        timeouts_of(&settings_power_plans::PowerPlan::default(), on_ac)
     }
 }
 
@@ -318,10 +931,26 @@ pub struct ExplorerViewDefaults {
 }
 
 pub fn explorer_view_defaults(roots: &BackendRoots, folder: &str) -> ExplorerViewDefaults {
-    let settings = clean_state_text(roots, "explorer_options")
-        .and_then(|t| settings_explorer_options::ExplorerSettings::from_text(&t).ok())
-        .map(|(s, _)| s)
-        .unwrap_or_default();
+    // Missing state is the documented defaults; corrupt or
+    // partially corrupt state is the model's restrictive
+    // posture with no folder memory. Collapsing corrupt into
+    // defaults would grant the permissive toggles (navigation
+    // pane, subfolder search) on damaged state.
+    let restrictive = || settings_explorer_options::ExplorerSettings {
+        options: settings_explorer_options::ExplorerOptions::restrictive(),
+        folder_views: settings_explorer_options::FolderViewMemory::default(),
+    };
+    let settings = match load_state(roots, "explorer_options") {
+        StateLoad::Missing => settings_explorer_options::ExplorerSettings::default(),
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => match settings_explorer_options::ExplorerSettings::from_text(&canonical) {
+            Ok((settings, 0)) if settings.validate().is_ok() => settings,
+            _ => restrictive(),
+        },
+        StateLoad::Present { .. } | StateLoad::Corrupt(_) => restrictive(),
+    };
     let o = &settings.options;
     let remembered = settings.folder_views.recall(folder);
     ExplorerViewDefaults {
@@ -358,12 +987,25 @@ fn sync_charmap(
 ) -> Result<(), String> {
     // Counted parse: canonical text must be fully understood;
     // a partially corrupt buffer never reaches the seam.
-    let (settings, skipped) = settings_charmap::CharmapSettings::from_text_counted(canonical)?;
+    let (settings, skipped) = settings_charmap::CharmapSettings::from_text_counted(canonical)
+        .map_err(|e| bounded_render(&e, 160))?;
     if skipped > 0 {
         return Err(format!(
             "charmap state is partially corrupt ({skipped} dropped line(s)/token(s)); \
              clipboard seam not written"
         ));
+    }
+    // Seam judgement: the parser caps the buffer, and no
+    // control character may ride the clipboard seam into a
+    // paste target. Benign picked characters stay exact.
+    if settings.copy_buffer.chars().count() > settings_charmap::MAX_COPY_LEN
+        || settings.copy_buffer.chars().any(|c| c.is_control())
+    {
+        return Err(
+            "charmap copy buffer is over the copy bound or carries control characters; \
+             clipboard seam not written"
+                .into(),
+        );
     }
     let path = clipboard_seam_file(roots);
     if settings.copy_buffer.is_empty() {
@@ -387,7 +1029,7 @@ fn sync_charmap(
 
 // ------------------------------------------------------------ policy
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PolicyGate {
     /// Policy enabled; carries the choice/number value if any.
     Allowed(Option<String>),
@@ -397,9 +1039,45 @@ pub enum PolicyGate {
     Unconfigured,
 }
 
+impl std::fmt::Debug for PolicyGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Bounded, credential-redacted Debug: a forged
+        // Allowed value must not echo a flood or a secret
+        // into logs. Benign values render exactly as derived.
+        match self {
+            PolicyGate::Allowed(value) => f
+                .debug_tuple("Allowed")
+                .field(&value.as_ref().map(|v| bounded_render(v, 64)))
+                .finish(),
+            PolicyGate::Denied => write!(f, "Denied"),
+            PolicyGate::Unconfigured => write!(f, "Unconfigured"),
+        }
+    }
+}
+
 pub fn policy_gate(roots: &BackendRoots, id: &str) -> PolicyGate {
+    if id.len() > MAX_IDENTITY_BYTES {
+        return PolicyGate::Denied;
+    }
     if settings_policy::policy_def(id).is_none() {
-        return PolicyGate::Unconfigured;
+        // A folded respelling of a known policy (case,
+        // separator, fullwidth, invisible, confusable) is
+        // judged as that policy for restriction only: it
+        // denies rather than reading Unconfigured, which
+        // agent access treats as allowed. It never grants
+        // the Enabled state the exact spelling would carry.
+        let folded = fold_identity(id, 64);
+        let respelled_known = folded.as_deref().is_some_and(|folded| {
+            !folded.is_empty()
+                && settings_policy::POLICY_CATALOG
+                    .iter()
+                    .any(|def| fold_identity(def.id, 64).as_deref() == Some(folded))
+        });
+        return if respelled_known {
+            PolicyGate::Denied
+        } else {
+            PolicyGate::Unconfigured
+        };
     }
     // Fail closed: a corrupt or partially-corrupt policy
     // file is Denied, never Unconfigured (which agent access
@@ -413,7 +1091,11 @@ pub fn policy_gate(roots: &BackendRoots, id: &str) -> PolicyGate {
         } => canonical,
         StateLoad::Present { .. } | StateLoad::Corrupt(_) => return PolicyGate::Denied,
     };
-    let settings = settings_policy::PolicySettings::from_text(&text);
+    // Counted reparse: canonical text that no longer parses
+    // cleanly denies instead of defaulting to unconfigured.
+    let Ok((settings, 0)) = settings_policy::PolicySettings::from_text_counted(&text) else {
+        return PolicyGate::Denied;
+    };
     match settings.set.effective(id).0 {
         settings_policy::PolicyState::Enabled(v) => PolicyGate::Allowed(v),
         settings_policy::PolicyState::Disabled => PolicyGate::Denied,
@@ -431,7 +1113,7 @@ pub fn agent_access_allowed(roots: &BackendRoots) -> bool {
 
 // ------------------------------------------------------------ family
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FamilyDecision {
     /// No such child profile; family controls do not apply.
     NoProfile,
@@ -448,7 +1130,7 @@ pub enum FamilyDecision {
 /// should use this (via [`family_launch_decision`]) so a
 /// corrupt state file and an app-allowlist refusal are
 /// distinguishable from bedtime/screen-time blocks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FamilyLaunchDecision {
     NoProfile,
     Allowed {
@@ -462,6 +1144,54 @@ pub enum FamilyLaunchDecision {
     /// Family state exists but is corrupt/partially corrupt;
     /// fail closed with the reason.
     CorruptState(String),
+}
+
+impl std::fmt::Debug for FamilyDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Bounded, credential-redacted Debug, exact for
+        // benign decisions as the derived form was.
+        match self {
+            FamilyDecision::NoProfile => write!(f, "NoProfile"),
+            FamilyDecision::Allowed { remaining_mins } => f
+                .debug_struct("Allowed")
+                .field("remaining_mins", remaining_mins)
+                .finish(),
+            FamilyDecision::Bedtime => write!(f, "Bedtime"),
+            FamilyDecision::ScreenTimeExhausted => write!(f, "ScreenTimeExhausted"),
+            FamilyDecision::CategoryBlocked(cat) => f
+                .debug_tuple("CategoryBlocked")
+                .field(&bounded_render(cat, 64))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for FamilyLaunchDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FamilyLaunchDecision::NoProfile => write!(f, "NoProfile"),
+            FamilyLaunchDecision::Allowed { remaining_mins } => f
+                .debug_struct("Allowed")
+                .field("remaining_mins", remaining_mins)
+                .finish(),
+            FamilyLaunchDecision::Bedtime => write!(f, "Bedtime"),
+            FamilyLaunchDecision::ScreenTimeExhausted => {
+                write!(f, "ScreenTimeExhausted")
+            }
+            FamilyLaunchDecision::CategoryBlocked(cat) => f
+                .debug_tuple("CategoryBlocked")
+                .field(&bounded_render(cat, 64))
+                .finish(),
+            FamilyLaunchDecision::AppNotAllowed(app) => f
+                .debug_tuple("AppNotAllowed")
+                .field(&bounded_render(app, 64))
+                .finish(),
+            FamilyLaunchDecision::CorruptState(reason) => f
+                .debug_tuple("CorruptState")
+                .field(&bounded_render(reason, 160))
+                .finish(),
+        }
+    }
 }
 
 fn family_decision_inner(
@@ -486,14 +1216,51 @@ fn family_decision_inner(
                 "family state partially corrupt ({skipped} line(s) dropped by the parser)"
             ));
         }
-        StateLoad::Corrupt(reason) => return FamilyLaunchDecision::CorruptState(reason),
+        StateLoad::Corrupt(reason) => {
+            return FamilyLaunchDecision::CorruptState(bounded_render(&reason, 160));
+        }
     };
     let Ok((settings, 0)) = settings_family::FamilySettings::from_text(&text) else {
         return FamilyLaunchDecision::CorruptState("family state did not parse cleanly".into());
     };
     let Some(profile) = settings.child(child) else {
-        return FamilyLaunchDecision::NoProfile;
+        // A respelled identity (invisible padding, fullwidth,
+        // confusable, accented, separator variant) of a
+        // configured child is that child for restriction
+        // only: blocked, never NoProfile/unrestricted. Case
+        // variants already match in the model lookup above.
+        // An identity flood past the budget is unjudgeable
+        // and likewise blocked while any profile exists.
+        if child.len() > MAX_IDENTITY_BYTES {
+            if !settings.children.is_empty() {
+                return FamilyLaunchDecision::CorruptState(
+                    "child identity exceeds the identity bound; refusing".into(),
+                );
+            }
+            return FamilyLaunchDecision::NoProfile;
+        }
+        let folded = fold_identity(child, 128);
+        let respelled = folded.as_deref().is_some_and(|folded| {
+            !folded.is_empty()
+                && settings
+                    .children
+                    .iter()
+                    .take(settings_family::MAX_CHILDREN)
+                    .any(|c| fold_identity(&c.name, 128).as_deref() == Some(folded))
+        });
+        return if respelled {
+            FamilyLaunchDecision::CorruptState("child identity respelling refused; refusing".into())
+        } else {
+            FamilyLaunchDecision::NoProfile
+        };
     };
+    // An out-of-range hour is a broken clock, not a daytime
+    // grant: bedtime judgement cannot run, so block.
+    if hour > 23 {
+        return FamilyLaunchDecision::CorruptState(format!(
+            "invalid hour {hour} (0..=23); refusing"
+        ));
+    }
     if profile.is_within_bedtime(hour) {
         return FamilyLaunchDecision::Bedtime;
     }
@@ -502,16 +1269,20 @@ fn family_decision_inner(
         return FamilyLaunchDecision::ScreenTimeExhausted;
     }
     if let Some(cat) = category {
-        if profile.is_category_blocked(cat) {
-            return FamilyLaunchDecision::CategoryBlocked(cat.to_string());
+        // Category identity past the budget is unjudgeable;
+        // it blocks rather than scanning padding or echoing
+        // a flood. The carried label is bounded/redacted,
+        // exact for benign categories.
+        if cat.len() > MAX_IDENTITY_BYTES || profile.is_category_blocked(cat) {
+            return FamilyLaunchDecision::CategoryBlocked(bounded_render(cat, 64));
         }
     }
     // Allowed-apps enforcement: a non-empty list is an
     // exact-match allowlist; empty is documented
     // unrestricted (see ChildProfile::is_app_allowed).
     if let Some(app) = app {
-        if !profile.is_app_allowed(app) {
-            return FamilyLaunchDecision::AppNotAllowed(app.to_string());
+        if app.len() > MAX_IDENTITY_BYTES || !profile.is_app_allowed(app) {
+            return FamilyLaunchDecision::AppNotAllowed(bounded_render(app, 64));
         }
     }
     FamilyLaunchDecision::Allowed {
@@ -577,18 +1348,45 @@ pub fn family_decision(
 
 // ------------------------------------------------------------ troubleshoot probes
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProbeResult {
     pub id: &'static str,
     pub ok: bool,
     pub detail: String,
 }
 
+impl std::fmt::Debug for ProbeResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Bounded, credential-redacted Debug, exact for
+        // benign probe rows as the derived form was.
+        f.debug_struct("ProbeResult")
+            .field("id", &self.id)
+            .field("ok", &self.ok)
+            .field("detail", &bounded_render(&self.detail, 256))
+            .finish()
+    }
+}
+
 /// Injectable probe roots so tests use fixture trees.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProbeRoots {
     pub net_dir: PathBuf,
     pub asound_dir: PathBuf,
+}
+
+impl std::fmt::Debug for ProbeRoots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeRoots")
+            .field(
+                "net_dir",
+                &bounded_render(&crate::core::bounded_path_echo(&self.net_dir), 160),
+            )
+            .field(
+                "asound_dir",
+                &bounded_render(&crate::core::bounded_path_echo(&self.asound_dir), 160),
+            )
+            .finish()
+    }
 }
 
 impl Default for ProbeRoots {
@@ -600,43 +1398,61 @@ impl Default for ProbeRoots {
     }
 }
 
-fn dir_entries_bounded(dir: &Path, cap: usize) -> Vec<String> {
+/// Matching entry names in a probe directory, or `None`
+/// when the directory is missing, symlinked, or not a plain
+/// directory (a planted link must not enumerate a victim
+/// directory into the probe report). The scan has an
+/// aggregate budget, matching is judged before the result
+/// cap so a flood of non-matching names cannot hide a real
+/// interface/card, and every returned name is a bounded,
+/// sanitized, credential-redacted label.
+fn probe_dir_names(dir: &Path, matches: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let md = std::fs::symlink_metadata(dir).ok()?;
+    if !md.is_dir() || md.file_type().is_symlink() {
+        return None;
+    }
     let mut names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if names.len() >= cap {
-                break;
-            }
-            names.push(e.file_name().to_string_lossy().into_owned());
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.take(4096) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let raw = entry.file_name().to_string_lossy().into_owned();
+        if matches(&raw) && names.len() < 64 {
+            names.push(clean_label(&raw, 64));
         }
     }
     names.sort();
-    names
+    names.dedup();
+    Some(names)
 }
 
 /// Observe-only host probes for the troubleshooting flows.
 /// Every probe is bounded and read-only; a missing subsystem
 /// reports not-ok with the reason, never an invented pass.
+/// Every detail is bounded, escaped, and credential-redacted
+/// before it reaches a render/report sink.
 pub fn run_probes(roots: &BackendRoots, probe: &ProbeRoots) -> Vec<ProbeResult> {
     let mut out = Vec::new();
     // Settings state dir exists and is a plain directory.
     let state_ok = std::fs::symlink_metadata(&roots.state_dir)
         .map(|md| md.is_dir() && !md.file_type().is_symlink())
         .unwrap_or(false);
+    let detail = if state_ok {
+        format!(
+            "{:?} is a plain directory",
+            crate::core::bounded_path_echo(&roots.state_dir)
+        )
+    } else {
+        format!(
+            "{:?} missing or not a plain directory",
+            crate::core::bounded_path_echo(&roots.state_dir)
+        )
+    };
     out.push(ProbeResult {
         id: "settings-state-dir",
         ok: state_ok,
-        detail: if state_ok {
-            format!(
-                "{:?} is a plain directory",
-                crate::core::bounded_path_echo(&roots.state_dir)
-            )
-        } else {
-            format!(
-                "{:?} missing or not a plain directory",
-                crate::core::bounded_path_echo(&roots.state_dir)
-            )
-        },
+        detail: bounded_render(&detail, 256),
     });
     // Every applet state file present parses through its model.
     let mut bad: Vec<&str> = Vec::new();
@@ -656,39 +1472,42 @@ pub fn run_probes(roots: &BackendRoots, probe: &ProbeRoots) -> Vec<ProbeResult> 
     out.push(ProbeResult {
         id: "applet-state-parse",
         ok: bad.is_empty(),
-        detail: if bad.is_empty() {
-            format!("{present} applet state file(s) parse")
-        } else {
-            format!("unparseable applet state: {}", bad.join(", "))
-        },
+        detail: bounded_render(
+            &if bad.is_empty() {
+                format!("{present} applet state file(s) parse")
+            } else {
+                format!("unparseable applet state: {}", bad.join(", "))
+            },
+            256,
+        ),
     });
     // Network interfaces (excluding loopback).
-    let ifaces: Vec<String> = dir_entries_bounded(&probe.net_dir, 64)
-        .into_iter()
-        .filter(|n| n != "lo")
-        .collect();
+    let ifaces = probe_dir_names(&probe.net_dir, |n| n != "lo");
     out.push(ProbeResult {
         id: "network-interfaces",
-        ok: !ifaces.is_empty(),
-        detail: if ifaces.is_empty() {
-            "no non-loopback network interface found".into()
-        } else {
-            format!("interfaces: {}", ifaces.join(", "))
-        },
+        ok: ifaces.as_ref().is_some_and(|names| !names.is_empty()),
+        detail: bounded_render(
+            &match &ifaces {
+                None => "network interface directory missing or not a plain directory".into(),
+                Some(names) if names.is_empty() => "no non-loopback network interface found".into(),
+                Some(names) => format!("interfaces: {}", names.join(", ")),
+            },
+            256,
+        ),
     });
     // Audio: ALSA card entries under /proc/asound.
-    let cards: Vec<String> = dir_entries_bounded(&probe.asound_dir, 64)
-        .into_iter()
-        .filter(|n| n.starts_with("card"))
-        .collect();
+    let cards = probe_dir_names(&probe.asound_dir, |n| n.starts_with("card"));
     out.push(ProbeResult {
         id: "audio-devices",
-        ok: !cards.is_empty(),
-        detail: if cards.is_empty() {
-            "no ALSA sound card found".into()
-        } else {
-            format!("sound cards: {}", cards.join(", "))
-        },
+        ok: cards.as_ref().is_some_and(|names| !names.is_empty()),
+        detail: bounded_render(
+            &match &cards {
+                None => "audio device directory missing or not a plain directory".into(),
+                Some(names) if names.is_empty() => "no ALSA sound card found".into(),
+                Some(names) => format!("sound cards: {}", names.join(", ")),
+            },
+            256,
+        ),
     });
     // Clock sanity: system time after 2020-01-01.
     let now = std::time::SystemTime::now()
@@ -714,12 +1533,18 @@ fn sync_troubleshoot(roots: &BackendRoots, report: &mut SyncReport) -> Result<()
          # Observe-only; no fix was executed.\n",
     );
     for p in &probes {
+        // One bounded, escaped, redacted line per probe: a
+        // hostile detail cannot forge a probe row or carry
+        // terminal escapes into the report file.
         out.push_str(&format!(
             "{}={} {}\n",
             p.id,
             if p.ok { "ok" } else { "problem" },
-            p.detail.replace('\n', " ")
+            bounded_render(&p.detail, 256)
         ));
+    }
+    if out.len() > 4096 || out.lines().count() != probes.len() + 2 {
+        return Err("probe report exceeded its bound; not written".into());
     }
     let path = probe_report_file(roots);
     write_atomic_0600(&path, &out)?;
@@ -737,13 +1562,24 @@ fn sync_troubleshoot(roots: &BackendRoots, report: &mut SyncReport) -> Result<()
 
 /// Round-2 consumer sync, called from `sync_module` after the
 /// state file is persisted. Modules without an honest offline
-/// consumer get an explicit state-only note.
+/// consumer get an explicit state-only note. An unknown or
+/// respelled module name is refused, never a silent success
+/// a caller could report as synced; the applet modules whose
+/// consumer sync lives in the backend dispatch itself
+/// (advanced/fonts/scheduler/color) are likewise refused
+/// here rather than no-oped.
 pub fn sync_consumers(
     roots: &BackendRoots,
     module: &str,
     canonical: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
+    if canonical.len() > MAX_CANONICAL_BYTES {
+        return Err(format!(
+            "canonical state for {:?} exceeds {MAX_CANONICAL_BYTES} bytes; refusing",
+            bounded_render(module, 64)
+        ));
+    }
     match module {
         "config_editor" => sync_config_editor(roots, canonical, report),
         "power_plans" => sync_power_plans(roots, canonical, report),
@@ -944,7 +1780,22 @@ pub fn sync_consumers(
             );
             Ok(())
         }
-        _ => Ok(()),
+        "advanced" | "fonts" | "scheduler" | "color" => Err(format!(
+            "{module:?} consumer sync is handled by the applet backend dispatch, \
+             not here; refusing a silent no-op"
+        )),
+        _ if crate::settings_applet_backends::SURFACE_BACKEND_MODULES.contains(&module) => {
+            report.notes.push(
+                "surface prefs stored; no consumer sync in this module and no host \
+                 leg driven from here"
+                    .into(),
+            );
+            Ok(())
+        }
+        _ => Err(format!(
+            "unknown module {:?}; no consumer sync performed",
+            bounded_render(module, 64)
+        )),
     }
 }
 
@@ -1469,5 +2320,468 @@ mod path_echo_pin_tests {
         };
         let probes = run_probes(&roots, &ProbeRoots::default());
         assert_eq!(probes[0].detail, "\"/tmp\" is a plain directory");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use settings_config_editor::ConfigValue;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletcons-hard-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn seed(r: &BackendRoots, module: &str, text: &str) {
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(crate::settings_applet_backends::state_file(r, module), text).unwrap();
+    }
+
+    fn report() -> SyncReport {
+        SyncReport::default()
+    }
+
+    #[test]
+    fn credential_config_keys_withheld_benign_exact() {
+        for path in [
+            "mail.password",
+            "shell.api-key",
+            "shell.api_key",
+            "shell.pass-word",
+            "shell.p-a-s-s-w-o-r-d",
+            "shell.auth_token",
+            "shell.session_id",
+            "wifi.psk",
+            "shell.key",
+            "shell.password_hint",
+            "shell.token2",
+            "shell.passwords",
+        ] {
+            assert!(
+                credential_config_entry(path, &ConfigValue::Str("hunter2".into())),
+                "{path} materialized"
+            );
+        }
+        assert!(credential_config_entry(
+            "accounts.pin",
+            &ConfigValue::Number(1234)
+        ));
+        for (path, value) in [
+            ("shell.accent", ConfigValue::Str("teal".into())),
+            ("ui.password_policy", ConfigValue::Str("strong".into())),
+            ("ui.token_count", ConfigValue::Number(3)),
+            ("shell.key_layout", ConfigValue::Str("us".into())),
+            ("shell.session_name", ConfigValue::Str("work".into())),
+            ("shell.cookie_recipe", ConfigValue::Str("oat".into())),
+            ("secretary.name", ConfigValue::Str("Ada".into())),
+            ("shell.tokenizer", ConfigValue::Str("word".into())),
+            ("shell.public_key", ConfigValue::Str("ssh-rsa AAAA".into())),
+            ("auth.required", ConfigValue::Bool(true)),
+            ("ui.password_hint_visible", ConfigValue::Bool(false)),
+        ] {
+            assert!(
+                !credential_config_entry(path, &value),
+                "{path} benign entry withheld"
+            );
+        }
+        // End to end: the secret never reaches the tree file
+        // or the read side; the benign value does.
+        let r = roots("credconfig");
+        let canonical = "config_editor.show_protected=true\n\
+             shell.accent=str:teal\nmail.password=str:hunter2\nshell.api-key=str:sk-live\n";
+        sync_consumers(&r, "config_editor", canonical, &mut report()).unwrap();
+        let text = std::fs::read_to_string(config_tree_file(&r)).unwrap();
+        assert!(text.contains("shell.accent"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("sk-live"), "{text}");
+        assert_eq!(
+            load_config_value(&r, "shell.accent"),
+            Some(ConfigValue::Str("teal".into()))
+        );
+        assert_eq!(load_config_value(&r, "mail.password"), None);
+    }
+
+    #[test]
+    fn planted_config_tree_partial_or_duplicate_serves_nothing() {
+        let r = roots("plantedconfig");
+        std::fs::create_dir_all(crabby_dir(&r)).unwrap();
+        for planted in [
+            // Duplicate in either order.
+            "shell.accent=str:teal\nshell.accent=str:red\n",
+            "shell.accent=str:red\nshell.accent=str:teal\n",
+            // Wrong-typed twin in either order.
+            "shell.accent=str:teal\nshell.accent=num:banana\n",
+            "shell.accent=num:banana\nshell.accent=str:teal\n",
+            // Protected/reserved/credential beside benign.
+            "shell.accent=str:teal\nsystem.hostname=str:secret-host\n",
+            "shell.accent=str:teal\nconfig_editor.show_protected=bool:false\n",
+            "shell.accent=str:teal\nmail.password=str:hunter2\n",
+            // Garbage beside benign.
+            "shell.accent=str:teal\ngarbage\n",
+        ] {
+            std::fs::write(config_tree_file(&r), planted).unwrap();
+            assert_eq!(
+                load_config_value(&r, "shell.accent"),
+                None,
+                "planted tree served: {planted:?}"
+            );
+        }
+        // Clean benign tree still serves exactly.
+        std::fs::write(config_tree_file(&r), "shell.accent=str:teal\n").unwrap();
+        assert_eq!(
+            load_config_value(&r, "shell.accent"),
+            Some(ConfigValue::Str("teal".into()))
+        );
+    }
+
+    #[test]
+    fn corrupt_canonical_refuses_without_overwriting_consumers() {
+        let r = roots("corruptcanonical");
+        std::fs::create_dir_all(crabby_dir(&r)).unwrap();
+        std::fs::write(config_tree_file(&r), "shell.accent=str:teal\n").unwrap();
+        let err = sync_consumers(
+            &r,
+            "config_editor",
+            "config_editor.show_protected=true\nshell.accent=str:red\ngarbage\n",
+            &mut report(),
+        )
+        .expect_err("partial config canonical refused");
+        assert!(err.contains("partially corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(config_tree_file(&r)).unwrap(),
+            "shell.accent=str:teal\n"
+        );
+        std::fs::write(power_plan_file(&r), "plan.id=balanced\n").unwrap();
+        let set = settings_power_plans::PowerPlanSet::default();
+        let err = sync_consumers(
+            &r,
+            "power_plans",
+            &format!("{}\ngarbage\n", set.to_text()),
+            &mut report(),
+        )
+        .expect_err("partial power canonical refused");
+        assert!(err.contains("partially corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(power_plan_file(&r)).unwrap(),
+            "plan.id=balanced\n"
+        );
+    }
+
+    #[test]
+    fn synced_power_strict_and_corrupt_fallback_restrictive() {
+        let r = roots("powerstrict");
+        // Missing everything: Balanced defaults, exact.
+        assert_eq!(
+            effective_timeouts_now(&r, true).display_mins,
+            settings_power_plans::PowerPlan::default().display_timeout_ac_mins
+        );
+        std::fs::create_dir_all(crabby_dir(&r)).unwrap();
+        for planted in [
+            // Unknown key beside valid timeouts.
+            "ac.display_mins=7\nac.sleep_mins=0\nac.hibernate_mins=0\nextra=1\n",
+            // Respelled key beside valid timeouts.
+            "ac.display_mins=7\nac.sleep_mins=0\nac.hibernate_mins=0\nac.sleep_mins\u{200b}=1\n",
+            // Relationship violation: sleep before display.
+            "ac.display_mins=30\nac.sleep_mins=5\nac.hibernate_mins=0\n",
+            // Partial other source.
+            "ac.display_mins=7\nac.sleep_mins=0\nac.hibernate_mins=0\ndc.display_mins=2\n",
+            // Duplicate in either order.
+            "ac.display_mins=7\nac.display_mins=9\nac.sleep_mins=0\nac.hibernate_mins=0\n",
+            "ac.display_mins=9\nac.display_mins=7\nac.sleep_mins=0\nac.hibernate_mins=0\n",
+        ] {
+            std::fs::write(power_plan_file(&r), planted).unwrap();
+            let got = effective_timeouts_now(&r, true);
+            assert_eq!(
+                got,
+                timeouts_of(&settings_power_plans::PowerPlan::power_saver(), true),
+                "planted synced plan adopted or not restrictive: {planted:?}"
+            );
+        }
+        // Corrupt backend state alone is restrictive too.
+        let r2 = roots("powercorrupt");
+        seed(&r2, "power_plans", "garbage\n");
+        assert_eq!(
+            effective_timeouts_now(&r2, false),
+            timeouts_of(&settings_power_plans::PowerPlan::power_saver(), false)
+        );
+        // Benign seeded synced file (no plan.name) exact.
+        std::fs::write(
+            power_plan_file(&r),
+            "plan.id=test\nac.display_mins=7\nac.sleep_mins=0\nac.hibernate_mins=0\n\
+             dc.display_mins=2\ndc.sleep_mins=3\ndc.hibernate_mins=0\n",
+        )
+        .unwrap();
+        assert_eq!(effective_timeouts_now(&r, true).display_mins, 7);
+        assert_eq!(effective_timeouts_now(&r, false).sleep_mins, 3);
+    }
+
+    #[test]
+    fn power_plan_label_invisible_and_credential_sanitized() {
+        let r = roots("powerlabel");
+        let mut set = settings_power_plans::PowerPlanSet::default();
+        let mut plan = settings_power_plans::PowerPlan::default();
+        plan.id = "desk".into();
+        plan.name = "Desk\u{202e}password hunter2".into();
+        plan.kind = settings_power_plans::PowerPlanKind::Custom;
+        plan.builtin = false;
+        set.plans.push(plan);
+        set.set_active("desk").unwrap();
+        sync_consumers(&r, "power_plans", &set.to_text(), &mut report()).unwrap();
+        let text = std::fs::read_to_string(power_plan_file(&r)).unwrap();
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn explorer_corrupt_restrictive_missing_default() {
+        let r = roots("explorercorrupt");
+        let missing = explorer_view_defaults(&r, "/home/user");
+        assert!(missing.show_nav_pane);
+        assert!(missing.search_include_subfolders);
+        seed(&r, "explorer_options", "garbage\n");
+        let corrupt = explorer_view_defaults(&r, "/home/user");
+        assert!(!corrupt.show_hidden_files);
+        assert!(corrupt.show_file_extensions);
+        assert!(corrupt.hide_protected_system_files);
+        assert!(!corrupt.show_nav_pane);
+        assert!(!corrupt.search_include_subfolders);
+        assert!(!corrupt.search_system_files);
+        assert!(!corrupt.remembered);
+    }
+
+    #[test]
+    fn policy_respelled_id_denies_exact_benign() {
+        let r = roots("policyfold");
+        let mut s = settings_policy::PolicySettings::default();
+        s.set
+            .set(
+                settings_policy::PolicyScope::Computer,
+                "agent.access",
+                settings_policy::PolicyState::Enabled(None),
+            )
+            .unwrap();
+        seed(&r, "policy", &s.to_text());
+        assert_eq!(policy_gate(&r, "agent.access"), PolicyGate::Allowed(None));
+        for respelled in [
+            "Agent.Access",
+            "agent-access",
+            "agent_access",
+            "agentaccess",
+            "agent.access\u{200b}",
+            "ａｇｅｎｔ．ａｃｃｅｓｓ",
+            "agent.аccess",
+        ] {
+            assert_eq!(
+                policy_gate(&r, respelled),
+                PolicyGate::Denied,
+                "{respelled:?} granted or unconfigured"
+            );
+        }
+        assert_eq!(policy_gate(&r, "no.such.policy"), PolicyGate::Unconfigured);
+        assert_eq!(
+            policy_gate(&r, &"x".repeat(MAX_IDENTITY_BYTES + 1)),
+            PolicyGate::Denied
+        );
+    }
+
+    #[test]
+    fn family_invalid_hour_respelled_child_and_bounded_echoes() {
+        let r = roots("familyhard");
+        let mut s = settings_family::FamilySettings::default();
+        let mut kid =
+            settings_family::ChildProfile::new("Kid", settings_family::AgeBand::Under13).unwrap();
+        kid.bedtime = Some(settings_family::BedtimeWindow::new(20, 7).unwrap());
+        kid.blocked_categories = vec!["games".into()];
+        kid.allowed_apps = vec!["Paint".into()];
+        s.add_child(kid).unwrap();
+        seed(&r, "family", &s.to_text());
+        // Benign exact decisions.
+        assert!(matches!(
+            family_launch_decision(&r, "Kid", 12, 0, None, "Paint"),
+            FamilyLaunchDecision::Allowed { .. }
+        ));
+        assert_eq!(
+            family_launch_decision(&r, "Kid", 12, 0, Some("games"), "Paint"),
+            FamilyLaunchDecision::CategoryBlocked("games".into())
+        );
+        // Invalid hour blocks instead of bypassing bedtime.
+        assert!(matches!(
+            family_launch_decision(&r, "Kid", 24, 0, None, "Paint"),
+            FamilyLaunchDecision::CorruptState(_)
+        ));
+        assert_eq!(
+            family_decision(&r, "Kid", 255, 0, None),
+            FamilyDecision::Bedtime
+        );
+        // Respelled child identity blocks, never NoProfile.
+        for respelled in ["Kid\u{200b}", " Kid ", "Ｋｉｄ", "Kïd", "K-i-d"] {
+            assert!(
+                matches!(
+                    family_launch_decision(&r, respelled, 12, 0, None, "Paint"),
+                    FamilyLaunchDecision::CorruptState(_)
+                ),
+                "{respelled:?} read as no profile"
+            );
+        }
+        assert_eq!(
+            family_launch_decision(&r, "Adult", 12, 0, None, "Paint"),
+            FamilyLaunchDecision::NoProfile
+        );
+        // Hostile category/app labels echo bounded/redacted.
+        let hostile = format!("games\n\u{1b}password=hunter2{}", "x".repeat(10_000));
+        let decision = family_launch_decision(&r, "Kid", 12, 0, Some(&hostile), "Paint");
+        let rendered = format!("{decision:?}");
+        assert!(rendered.len() < 300, "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        let decision =
+            family_launch_decision(&r, "Kid", 12, 0, None, &"y".repeat(MAX_IDENTITY_BYTES + 1));
+        assert!(matches!(decision, FamilyLaunchDecision::AppNotAllowed(_)));
+        assert!(format!("{decision:?}").len() < 300);
+    }
+
+    #[test]
+    fn probes_hostile_names_bounded_and_symlink_refused() {
+        let r = roots("probehard");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        let base = r.state_dir.parent().unwrap().to_path_buf();
+        let net = base.join("net");
+        let asound = base.join("asound");
+        std::fs::create_dir_all(&net).unwrap();
+        std::fs::create_dir_all(&asound).unwrap();
+        // A flood of non-matching audio entries must not hide
+        // the card; hostile interface names stay bounded.
+        for i in 0..200 {
+            std::fs::create_dir_all(asound.join(format!("pcm{i}"))).unwrap();
+        }
+        std::fs::create_dir_all(asound.join("card0")).unwrap();
+        std::fs::create_dir_all(net.join("password=hunter2")).unwrap();
+        std::fs::create_dir_all(net.join(format!("eth{}", "x".repeat(200)))).unwrap();
+        let probes = run_probes(
+            &r,
+            &ProbeRoots {
+                net_dir: net.clone(),
+                asound_dir: asound.clone(),
+            },
+        );
+        let audio = probes.iter().find(|p| p.id == "audio-devices").unwrap();
+        assert!(audio.ok, "{audio:?}");
+        let network = probes
+            .iter()
+            .find(|p| p.id == "network-interfaces")
+            .unwrap();
+        assert!(network.ok, "{network:?}");
+        assert!(!network.detail.contains("hunter2"), "{}", network.detail);
+        assert!(network.detail.len() < 400, "{}", network.detail);
+        assert!(!network.detail.contains('\n'));
+        #[cfg(unix)]
+        {
+            let link = base.join("net-link");
+            std::os::unix::fs::symlink(&net, &link).unwrap();
+            let probes = run_probes(
+                &r,
+                &ProbeRoots {
+                    net_dir: link,
+                    asound_dir: asound,
+                },
+            );
+            let network = probes
+                .iter()
+                .find(|p| p.id == "network-interfaces")
+                .unwrap();
+            assert!(!network.ok, "{network:?}");
+            assert!(network.detail.contains("not a plain directory"));
+        }
+    }
+
+    #[test]
+    fn dispatch_unknown_respelled_and_backend_owned_refused() {
+        let r = roots("dispatch");
+        for module in [
+            "bogus",
+            "Policy",
+            "policy\u{200b}",
+            "config-editor",
+            "advanced",
+        ] {
+            let err = sync_consumers(&r, module, "", &mut report())
+                .expect_err("unknown/backend-owned module refused");
+            assert!(err.len() < 300, "{err}");
+        }
+        let err = sync_consumers(&r, &"x".repeat(100_000), "", &mut report())
+            .expect_err("flood module refused");
+        assert!(err.len() < 300, "{err}");
+        // A known surface module still syncs with an honest note.
+        let mut rep = report();
+        sync_consumers(&r, "widgets_board", "", &mut rep).unwrap();
+        assert!(rep.notes.iter().any(|n| n.contains("no consumer sync")));
+        // Oversize canonical refuses before any consumer runs.
+        assert!(sync_consumers(
+            &r,
+            "policy",
+            &"x".repeat(MAX_CANONICAL_BYTES + 1),
+            &mut report()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn render_redaction_benign_exact_and_debug_bounded() {
+        for benign in [
+            "password policy",
+            "token count",
+            "secret recipe",
+            "session name",
+            "key layout",
+            "cookie recipe",
+            "secretary Ada",
+            "tokenizer settings",
+            "High performance",
+            "games",
+        ] {
+            assert_eq!(bounded_render(benign, 64), benign);
+        }
+        for hostile in [
+            "password=hunter2",
+            "password hunter2",
+            "pass\u{200b}word=hunter2",
+            "ｐａｓｓｗｏｒｄ=hunter2",
+            "auth code 123456",
+            "Bearer abc.def.ghi",
+            "api-key: sk-live",
+        ] {
+            let rendered = bounded_render(hostile, 64);
+            assert!(!rendered.contains("hunter2"), "{rendered}");
+            assert!(!rendered.contains("123456"), "{rendered}");
+            assert!(!rendered.contains("sk-live"), "{rendered}");
+            assert!(rendered.contains("[redacted]"), "{rendered}");
+        }
+        // Forged enum payloads render bounded in Debug.
+        let forged = PolicyGate::Allowed(Some(format!("password=hunter2{}", "x".repeat(10_000))));
+        let rendered = format!("{forged:?}");
+        assert!(
+            rendered.len() < 300 && !rendered.contains("hunter2"),
+            "{rendered}"
+        );
+        assert_eq!(
+            format!("{:?}", PolicyGate::Allowed(Some("stable".into()))),
+            "Allowed(Some(\"stable\"))"
+        );
+        assert_eq!(
+            format!("{:?}", FamilyDecision::CategoryBlocked("games".into())),
+            "CategoryBlocked(\"games\")"
+        );
     }
 }

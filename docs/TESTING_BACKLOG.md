@@ -360,6 +360,22 @@ is not lost while they wait.
       a WAV file's Details fields and comments-only strip, on
       Linux VM and real Windows/macOS hardware.
 
+## Explorer TIFF + SVG tag editing owed (2027-01-02, chief lane)
+- [ ] Real producer corpus: scanner/camera/Photoshop TIFF
+      files (multi-page, tiled, JPEG-compressed strips,
+      CMYK, 16-bit, XMP/IPTC packets, BigTIFF must refuse
+      rewrites untouched) and Inkscape/Illustrator/Figma
+      SVG files (RDF metadata, DOCTYPE variants, embedded
+      fonts/images, scripts); edit/strip
+      Title/Artist/Year/Comment, verify rendering and tag
+      round-trip in Windows Explorer/macOS Finder and an
+      independent reader (exiftool/Inkscape), image/drawing
+      bytes unchanged.
+- [ ] Live Properties dialog proof (Light/Dark/Glass)
+      editing a TIFF file's and an SVG file's Details
+      fields and comments-only/all-tags strip, on Linux VM
+      and real Windows/macOS hardware.
+
 ## Explorer AIFF/AIFC + AVI tag editing owed (2027-01-01, chief lane)
 - [ ] Real producer corpus: ffmpeg/Audacity/Logic AIFF/AIFC
       files incl. embedded `ID3 ` chunks (incl. multiple

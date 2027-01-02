@@ -7063,3 +7063,577 @@ mod settings_display_transition_tests {
         assert!(entry.to_log_line().len() < 1024);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Layout/enumeration/mode digests and apply-readiness planning (additive)
+//
+// Pure, bounded summaries for panel badges, diagnostics, and agent
+// planning. Outputs are counts, booleans, and static category strings
+// only: monitor ids, EDID names, and manufacturer strings are
+// counted, never echoed. Scans are capped so a hostile enumeration
+// cannot turn a digest into unbounded (or quadratic) work;
+// truncation is disclosed, not hidden.
+// ---------------------------------------------------------------------------
+
+/// Most configured monitors one layout digest scans.
+pub const MAX_DIGEST_LAYOUT_MONITORS: usize = 64;
+/// Most enumerated monitors one enumeration digest scans.
+pub const MAX_DIGEST_ENUMERATED_MONITORS: usize = 128;
+/// Most modes one mode digest scans.
+pub const MAX_DIGEST_MODES: usize = 512;
+
+/// Bounded counts over configured [`DisplaySettings`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayLayoutDigest {
+    pub monitors_scanned: usize,
+    pub truncated: bool,
+    pub enabled: usize,
+    pub disabled: usize,
+    pub primary_count: usize,
+    pub portrait: usize,
+    pub flipped: usize,
+    pub interlaced_modes: usize,
+    pub invalid_modes: usize,
+    /// Saturating logical-pixel total over enabled monitors.
+    pub enabled_logical_pixels: u64,
+    /// Virtual-desktop bounds, only when the whole configuration fit
+    /// the scan cap (bounds over a prefix would misstate the layout).
+    pub bounds_width: Option<u32>,
+    pub bounds_height: Option<u32>,
+}
+
+impl DisplayLayoutDigest {
+    pub fn category(&self) -> &'static str {
+        if self.monitors_scanned == 0 {
+            "no-monitors"
+        } else if self.enabled == 0 {
+            "all-disabled"
+        } else if self.primary_count == 0 {
+            "no-primary"
+        } else if self.primary_count > 1 {
+            "multiple-primary"
+        } else if self.invalid_modes > 0 {
+            "invalid-mode"
+        } else if self.enabled == 1 {
+            "single-display"
+        } else {
+            "multi-display"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "display layout {}: {}/{} enabled, {} primary, {} portrait{}",
+            self.category(),
+            self.enabled,
+            self.monitors_scanned,
+            self.primary_count,
+            self.portrait,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest a configuration in one capped pass.
+pub fn display_layout_digest(settings: &DisplaySettings) -> DisplayLayoutDigest {
+    let mut digest = DisplayLayoutDigest {
+        truncated: settings.monitors.len() > MAX_DIGEST_LAYOUT_MONITORS,
+        ..DisplayLayoutDigest::default()
+    };
+    for monitor in settings.monitors.iter().take(MAX_DIGEST_LAYOUT_MONITORS) {
+        digest.monitors_scanned += 1;
+        if monitor.enabled {
+            digest.enabled += 1;
+            let (width, height) = monitor.logical_size();
+            digest.enabled_logical_pixels = digest
+                .enabled_logical_pixels
+                .saturating_add(u64::from(width).saturating_mul(u64::from(height)));
+        } else {
+            digest.disabled += 1;
+        }
+        digest.primary_count += usize::from(monitor.primary);
+        digest.portrait += usize::from(monitor.orientation.swaps_axes());
+        digest.flipped += usize::from(matches!(
+            monitor.orientation,
+            Orientation::LandscapeFlipped | Orientation::PortraitFlipped
+        ));
+        digest.interlaced_modes += usize::from(monitor.mode.interlaced);
+        digest.invalid_modes += usize::from(!monitor.mode.is_valid());
+    }
+    if !digest.truncated {
+        if let Some((_, _, width, height)) = settings.desktop_bounds() {
+            digest.bounds_width = Some(width);
+            digest.bounds_height = Some(height);
+        }
+    }
+    digest
+}
+
+/// Bounded counts over enumerated [`MonitorInfo`] hardware facts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayEnumerationDigest {
+    pub monitors_scanned: usize,
+    pub truncated: bool,
+    pub connected: usize,
+    pub disconnected: usize,
+    pub internal: usize,
+    pub external: usize,
+    pub virtual_displays: usize,
+    pub unknown_connector: usize,
+    pub with_modes: usize,
+    pub without_modes: usize,
+    /// Connected monitors with a usable preferred mode.
+    pub with_preferred_mode: usize,
+    /// Saturating mode total; each monitor contributes at most
+    /// [`MAX_MODES_PER_MONITOR`], matching the enumeration policy.
+    pub modes_counted: usize,
+}
+
+impl DisplayEnumerationDigest {
+    pub fn category(&self) -> &'static str {
+        if self.monitors_scanned == 0 {
+            "no-monitors"
+        } else if self.connected == 0 {
+            "none-connected"
+        } else if self.with_preferred_mode == 0 {
+            "no-usable-mode"
+        } else if self.connected == 1 {
+            "single-connected"
+        } else {
+            "multi-connected"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "display enumeration {}: {}/{} connected, {} internal, {} external, {} modes{}",
+            self.category(),
+            self.connected,
+            self.monitors_scanned,
+            self.internal,
+            self.external,
+            self.modes_counted,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest an enumeration in one capped pass.
+pub fn display_enumeration_digest(infos: &[MonitorInfo]) -> DisplayEnumerationDigest {
+    let mut digest = DisplayEnumerationDigest {
+        truncated: infos.len() > MAX_DIGEST_ENUMERATED_MONITORS,
+        ..DisplayEnumerationDigest::default()
+    };
+    for info in infos.iter().take(MAX_DIGEST_ENUMERATED_MONITORS) {
+        digest.monitors_scanned += 1;
+        if info.connected {
+            digest.connected += 1;
+            digest.with_preferred_mode += usize::from(info.preferred_mode().is_some());
+        } else {
+            digest.disconnected += 1;
+        }
+        match info.connector {
+            ConnectorKind::Internal => digest.internal += 1,
+            ConnectorKind::Virtual => digest.virtual_displays += 1,
+            ConnectorKind::Unknown => digest.unknown_connector += 1,
+            _ => digest.external += 1,
+        }
+        if info.modes.is_empty() {
+            digest.without_modes += 1;
+        } else {
+            digest.with_modes += 1;
+        }
+        digest.modes_counted = digest
+            .modes_counted
+            .saturating_add(info.modes.len().min(MAX_MODES_PER_MONITOR));
+    }
+    digest
+}
+
+/// Static refresh bucket for a millihertz rate. Invalid rates are
+/// their own bucket, never rounded into a plausible one.
+pub fn refresh_bucket(millihz: u32) -> &'static str {
+    if !(10_000..=1_000_000).contains(&millihz) {
+        "invalid"
+    } else if millihz < 30_000 {
+        "under-30hz"
+    } else if millihz < 60_000 {
+        "30-to-59hz"
+    } else if millihz < 120_000 {
+        "60-to-119hz"
+    } else {
+        "120hz-plus"
+    }
+}
+
+/// Bounded counts over one monitor's mode list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayModeDigest {
+    pub modes_scanned: usize,
+    pub truncated: bool,
+    pub valid: usize,
+    pub invalid: usize,
+    pub preferred: usize,
+    pub interlaced: usize,
+    pub distinct_resolutions: usize,
+    pub refresh_under_30hz: usize,
+    pub refresh_30_to_59hz: usize,
+    pub refresh_60_to_119hz: usize,
+    pub refresh_120hz_plus: usize,
+    /// Fastest valid refresh in millihertz, if any mode is valid.
+    pub max_valid_refresh_millihz: Option<u32>,
+}
+
+impl DisplayModeDigest {
+    pub fn category(&self) -> &'static str {
+        if self.modes_scanned == 0 {
+            "no-modes"
+        } else if self.valid == 0 {
+            "no-valid-modes"
+        } else if self.refresh_120hz_plus > 0 {
+            "high-refresh-available"
+        } else {
+            "standard-refresh"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "display modes {}: {}/{} valid, {} resolutions, fastest {}{}",
+            self.category(),
+            self.valid,
+            self.modes_scanned,
+            self.distinct_resolutions,
+            self.max_valid_refresh_millihz
+                .map(|millihz| RefreshRate { millihz }.label())
+                .unwrap_or_else(|| "unknown".to_string()),
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest a mode list in one capped pass. Distinct resolutions are
+/// counted over valid modes only, in a set bounded by the scan cap.
+pub fn display_mode_digest(modes: &[DisplayMode]) -> DisplayModeDigest {
+    let mut digest = DisplayModeDigest {
+        truncated: modes.len() > MAX_DIGEST_MODES,
+        ..DisplayModeDigest::default()
+    };
+    let mut resolutions = BTreeSet::new();
+    for mode in modes.iter().take(MAX_DIGEST_MODES) {
+        digest.modes_scanned += 1;
+        digest.preferred += usize::from(mode.preferred);
+        digest.interlaced += usize::from(mode.interlaced);
+        if mode.is_valid() {
+            digest.valid += 1;
+            resolutions.insert((mode.resolution.width, mode.resolution.height));
+            digest.max_valid_refresh_millihz = Some(
+                digest
+                    .max_valid_refresh_millihz
+                    .map_or(mode.refresh.millihz, |best| best.max(mode.refresh.millihz)),
+            );
+            match refresh_bucket(mode.refresh.millihz) {
+                "under-30hz" => digest.refresh_under_30hz += 1,
+                "30-to-59hz" => digest.refresh_30_to_59hz += 1,
+                "120hz-plus" => digest.refresh_120hz_plus += 1,
+                _ => digest.refresh_60_to_119hz += 1,
+            }
+        } else {
+            digest.invalid += 1;
+        }
+    }
+    digest.distinct_resolutions = resolutions.len();
+    digest
+}
+
+/// Ordered static apply steps plus static blockers. Planning only:
+/// nothing here touches a compositor, and no monitor id is echoed.
+/// Identity matching is bounded: over-cap inputs block as a whole
+/// rather than judging a prefix (matching `from_detected` policy).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayApplyPlan {
+    pub steps: Vec<&'static str>,
+    pub blockers: Vec<&'static str>,
+}
+
+impl DisplayApplyPlan {
+    pub fn ready(&self) -> bool {
+        self.blockers.is_empty()
+    }
+
+    pub fn category(&self) -> &'static str {
+        if self.ready() {
+            "ready"
+        } else {
+            "blocked"
+        }
+    }
+}
+
+/// Plan applying a configuration against enumerated hardware:
+/// modes/scales/orientations first, primary assignment last.
+pub fn display_apply_plan(settings: &DisplaySettings, infos: &[MonitorInfo]) -> DisplayApplyPlan {
+    let mut plan = DisplayApplyPlan::default();
+    if settings.monitors.len() > MAX_DIGEST_LAYOUT_MONITORS
+        || infos.len() > MAX_DIGEST_ENUMERATED_MONITORS
+    {
+        plan.blockers.push("enumeration-too-large");
+        return plan;
+    }
+    let layout = display_layout_digest(settings);
+    if layout.monitors_scanned == 0 {
+        plan.blockers.push("no-monitors-configured");
+        return plan;
+    }
+    if layout.enabled == 0 {
+        plan.blockers.push("no-enabled-monitor");
+    }
+    if layout.primary_count == 0 {
+        plan.blockers.push("no-primary-monitor");
+    } else if layout.primary_count > 1 {
+        plan.blockers.push("multiple-primary-monitors");
+    }
+    if layout.invalid_modes > 0 {
+        plan.blockers.push("invalid-mode-configured");
+    }
+    // Every enabled configured monitor must be enumerated and
+    // connected; both lists are within their caps, so this bounded
+    // cross-check cannot go quadratic on hostile input.
+    let mut unconnected = false;
+    for monitor in settings.monitors.iter().filter(|m| m.enabled) {
+        let connected = infos
+            .iter()
+            .any(|info| info.id == monitor.id && info.connected);
+        if !connected {
+            unconnected = true;
+            break;
+        }
+    }
+    if unconnected {
+        plan.blockers.push("enabled-monitor-not-connected");
+    }
+    if plan.blockers.is_empty() {
+        plan.steps.push("apply-modes");
+        plan.steps.push("apply-scales");
+        if layout.portrait > 0 || layout.flipped > 0 {
+            plan.steps.push("apply-orientations");
+        }
+        plan.steps.push("set-primary");
+    }
+    plan
+}
+
+#[cfg(test)]
+mod display_digest_tests {
+    use super::*;
+
+    fn mode(width: u32, height: u32, hz: u32) -> DisplayMode {
+        DisplayMode::new(Resolution::new(width, height), RefreshRate::from_hz(hz))
+    }
+
+    fn info(id: &str, connector: ConnectorKind, connected: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId::new(id),
+            connector,
+            connected,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![mode(1920, 1080, 60)],
+            diagonal_inches: None,
+        }
+    }
+
+    fn settings_with(monitors: Vec<MonitorSettings>) -> DisplaySettings {
+        DisplaySettings {
+            monitors,
+            ..DisplaySettings::default()
+        }
+    }
+
+    #[test]
+    fn empty_layout_is_no_monitors() {
+        let digest = display_layout_digest(&DisplaySettings::default());
+        assert_eq!(digest.category(), "no-monitors");
+        assert_eq!(digest.bounds_width, None);
+        assert!(digest.summary_line().contains("0/0 enabled"));
+    }
+
+    #[test]
+    fn layout_counts_primary_portrait_and_bounds() {
+        let mut primary = MonitorSettings::new(MonitorId::new("eDP-1"), mode(1920, 1080, 60));
+        primary.primary = true;
+        let mut side = MonitorSettings::new(MonitorId::new("HDMI-A-1"), mode(1920, 1080, 60));
+        side.orientation = Orientation::Portrait;
+        side.position_x = 1920;
+        let digest = display_layout_digest(&settings_with(vec![primary, side]));
+        assert_eq!(digest.category(), "multi-display");
+        assert_eq!(
+            (digest.enabled, digest.primary_count, digest.portrait),
+            (2, 1, 1)
+        );
+        assert_eq!(digest.bounds_width, Some(1920 + 1080));
+        assert_eq!(digest.bounds_height, Some(1920));
+        assert!(digest.enabled_logical_pixels > 0);
+    }
+
+    #[test]
+    fn layout_flags_no_primary_multiple_primary_and_invalid() {
+        let one = MonitorSettings::new(MonitorId::new("eDP-1"), mode(1920, 1080, 60));
+        assert_eq!(
+            display_layout_digest(&settings_with(vec![one.clone()])).category(),
+            "no-primary"
+        );
+        let mut a = one.clone();
+        a.primary = true;
+        let mut b = one.clone();
+        b.primary = true;
+        assert_eq!(
+            display_layout_digest(&settings_with(vec![a, b])).category(),
+            "multiple-primary"
+        );
+        let mut forged = one;
+        forged.primary = true;
+        forged.mode = mode(0, 0, 0);
+        let digest = display_layout_digest(&settings_with(vec![forged]));
+        assert_eq!(digest.category(), "invalid-mode");
+        assert_eq!(digest.invalid_modes, 1);
+    }
+
+    #[test]
+    fn layout_caps_oversized_configuration() {
+        let monitors: Vec<MonitorSettings> = (0..MAX_DIGEST_LAYOUT_MONITORS + 10)
+            .map(|i| MonitorSettings::new(MonitorId::new(&format!("DP-{i}")), mode(1920, 1080, 60)))
+            .collect();
+        let digest = display_layout_digest(&settings_with(monitors));
+        assert!(digest.truncated);
+        assert_eq!(digest.monitors_scanned, MAX_DIGEST_LAYOUT_MONITORS);
+        assert_eq!(digest.bounds_width, None, "no bounds over a prefix");
+    }
+
+    #[test]
+    fn enumeration_counts_connectors_without_echoing_names() {
+        let marker = ["edid", "marker", "value"].join("-");
+        let mut internal = info("eDP-1", ConnectorKind::Internal, true);
+        internal.display_name = Some(marker.clone());
+        internal.manufacturer = Some(marker.clone());
+        let infos = vec![
+            internal,
+            info("HDMI-A-1", ConnectorKind::Hdmi, true),
+            info("DP-1", ConnectorKind::DisplayPort, false),
+            info("Virtual-1", ConnectorKind::Virtual, false),
+        ];
+        let digest = display_enumeration_digest(&infos);
+        assert_eq!(digest.category(), "multi-connected");
+        assert_eq!((digest.connected, digest.disconnected), (2, 2));
+        assert_eq!(
+            (digest.internal, digest.external, digest.virtual_displays),
+            (1, 2, 1)
+        );
+        assert_eq!(digest.with_preferred_mode, 2);
+        assert!(!digest.summary_line().contains(&marker));
+        assert!(!format!("{digest:?}").contains(&marker));
+        assert_eq!(display_enumeration_digest(&[]).category(), "no-monitors");
+    }
+
+    #[test]
+    fn enumeration_caps_oversized_input() {
+        let infos: Vec<MonitorInfo> = (0..MAX_DIGEST_ENUMERATED_MONITORS + 20)
+            .map(|i| info(&format!("DP-{i}"), ConnectorKind::DisplayPort, true))
+            .collect();
+        let digest = display_enumeration_digest(&infos);
+        assert!(digest.truncated);
+        assert_eq!(digest.monitors_scanned, MAX_DIGEST_ENUMERATED_MONITORS);
+        assert_eq!(digest.modes_counted, MAX_DIGEST_ENUMERATED_MONITORS);
+    }
+
+    #[test]
+    fn refresh_buckets_cover_boundaries_and_invalid() {
+        assert_eq!(refresh_bucket(0), "invalid");
+        assert_eq!(refresh_bucket(9_999), "invalid");
+        assert_eq!(refresh_bucket(24_000), "under-30hz");
+        assert_eq!(refresh_bucket(30_000), "30-to-59hz");
+        assert_eq!(refresh_bucket(59_940), "30-to-59hz");
+        assert_eq!(refresh_bucket(60_000), "60-to-119hz");
+        assert_eq!(refresh_bucket(120_000), "120hz-plus");
+        assert_eq!(refresh_bucket(u32::MAX), "invalid");
+    }
+
+    #[test]
+    fn mode_digest_buckets_distinct_and_fastest() {
+        let mut preferred = mode(2560, 1440, 144);
+        preferred.preferred = true;
+        let modes = vec![
+            preferred,
+            mode(2560, 1440, 60),
+            mode(1920, 1080, 60),
+            mode(1920, 1080, 24),
+            mode(0, 0, 0),
+        ];
+        let digest = display_mode_digest(&modes);
+        assert_eq!(digest.category(), "high-refresh-available");
+        assert_eq!((digest.valid, digest.invalid, digest.preferred), (4, 1, 1));
+        assert_eq!(digest.distinct_resolutions, 2);
+        assert_eq!(digest.max_valid_refresh_millihz, Some(144_000));
+        assert_eq!(
+            (
+                digest.refresh_under_30hz,
+                digest.refresh_60_to_119hz,
+                digest.refresh_120hz_plus
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(display_mode_digest(&[]).category(), "no-modes");
+        assert_eq!(
+            display_mode_digest(&[mode(0, 0, 0)]).category(),
+            "no-valid-modes"
+        );
+    }
+
+    #[test]
+    fn mode_digest_caps_oversized_input() {
+        let modes = vec![mode(1920, 1080, 60); MAX_DIGEST_MODES + 50];
+        let digest = display_mode_digest(&modes);
+        assert!(digest.truncated);
+        assert_eq!(digest.modes_scanned, MAX_DIGEST_MODES);
+        assert_eq!(digest.distinct_resolutions, 1);
+    }
+
+    #[test]
+    fn apply_plan_ready_orders_steps() {
+        let mut primary = MonitorSettings::new(MonitorId::new("eDP-1"), mode(1920, 1080, 60));
+        primary.primary = true;
+        let settings = settings_with(vec![primary]);
+        let infos = vec![info("eDP-1", ConnectorKind::Internal, true)];
+        let plan = display_apply_plan(&settings, &infos);
+        assert!(plan.ready());
+        assert_eq!(plan.category(), "ready");
+        assert_eq!(
+            plan.steps,
+            vec!["apply-modes", "apply-scales", "set-primary"]
+        );
+    }
+
+    #[test]
+    fn apply_plan_blockers_for_primary_and_disconnected() {
+        let monitor = MonitorSettings::new(MonitorId::new("eDP-1"), mode(1920, 1080, 60));
+        let settings = settings_with(vec![monitor]);
+        let plan = display_apply_plan(&settings, &[]);
+        assert!(!plan.ready());
+        assert_eq!(plan.category(), "blocked");
+        assert!(plan.blockers.contains(&"no-primary-monitor"));
+        assert!(plan.blockers.contains(&"enabled-monitor-not-connected"));
+        assert!(plan.steps.is_empty());
+        let empty = display_apply_plan(&DisplaySettings::default(), &[]);
+        assert_eq!(empty.blockers, vec!["no-monitors-configured"]);
+    }
+
+    #[test]
+    fn apply_plan_refuses_oversized_enumeration_whole() {
+        let infos: Vec<MonitorInfo> = (0..MAX_DIGEST_ENUMERATED_MONITORS + 1)
+            .map(|i| info(&format!("DP-{i}"), ConnectorKind::DisplayPort, true))
+            .collect();
+        let plan = display_apply_plan(&DisplaySettings::default(), &infos);
+        assert_eq!(plan.blockers, vec!["enumeration-too-large"]);
+        assert!(plan.steps.is_empty());
+    }
+}
