@@ -60,8 +60,8 @@ been run on a real Mac by us; CI GUI smoke on an Apple Silicon runner
 passed. See the [direct download links](#download) for the suite and
 individual apps.
 The agent API catalog count is **unreconciled**: the facade catalog
-pin (`CATALOG_PIN` in `crates/crabby-agent/src/apps.rs`, measured
-2026-12-26) records **1,305 descriptors**, while the bus, host and
+pin (`CATALOG_PIN` in `crates/crabby-agent/src/apps.rs`)
+records **1,318 descriptors**, while the bus, host and
 ttev registries still assert **1,295**; which number a real client
 sees is recorded as owed in
 [`docs/TESTING_BACKLOG.md`](docs/TESTING_BACKLOG.md), so neither
@@ -448,12 +448,13 @@ login/lock) and the 59-page Settings core (42 pages in launch scope)
 share the suite's design tokens
 and density controls — Light, Dark and Glass, customizable scale, text,
 padding, icons and radius. Crabby OS is a Linux-based distro in
-development (ISO boot-tested); compatibility via Proton/Wine and seamless
+development (ISO prototype; QEMU boot test wired in CI, no green
+run observed yet); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
 Agents operate Crabby through typed actions (catalog count
-unreconciled: 1,305 facade descriptors vs 1,295 in the bus, host
+unreconciled: 1,318 facade descriptors vs 1,295 in the bus, host
 and ttev registries, reconciliation owed) — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
