@@ -2826,3 +2826,204 @@ mod preview_plan_tests {
         assert!(plan.requests.is_empty() && plan.is_complete());
     }
 }
+
+// ------------------------------------------------- switcher order plan
+//
+// Non-visual planner: given the tiles a session would show and
+// a set of pinned window ids, compute the display order --
+// pinned first (in pin order), then urgent tiles, then the
+// rest in their existing MRU order -- plus a digest of that
+// order so callers can detect reordering without logging tile
+// titles or app names. Pure and bounded: at most `MAX_WINDOWS`
+// tiles and `MAX_PINNED_WINDOWS` pins are examined, duplicate
+// or unknown pins are ignored, and the result carries window
+// ids and counts only.
+
+/// Most pinned window ids honoured by the order planner.
+pub const MAX_PINNED_WINDOWS: usize = 64;
+
+/// Planned tile order plus a content-free summary of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwitcherOrderPlan {
+    /// Window ids in planned display order.
+    pub order: Vec<u64>,
+    /// Tiles examined (capped at `MAX_WINDOWS`).
+    pub tile_count: usize,
+    /// Windows behind the examined tiles, groups included.
+    pub window_count: usize,
+    pub urgent_count: usize,
+    pub minimized_count: usize,
+    /// Pins that matched an examined tile.
+    pub pinned_applied: usize,
+    /// True when tiles or pins exceeded their caps and the
+    /// tail was not examined.
+    pub truncated: bool,
+    /// FNV-1a digest of `order` plus per-tile state flags:
+    /// changes when the order or a tile's urgent/minimized/
+    /// group state changes, never derived from titles.
+    pub digest: u64,
+}
+
+impl SwitcherOrderPlan {
+    /// Position of `window_id` in the planned order, if any.
+    pub fn position_of(&self, window_id: u64) -> Option<usize> {
+        self.order.iter().position(|id| *id == window_id)
+    }
+}
+
+/// Plan the display order for `tiles` with `pinned` window ids
+/// first. Within each band (pinned / urgent / rest) the input
+/// order is preserved, so MRU order survives for unpinned,
+/// non-urgent tiles. A tile whose id repeats an earlier tile
+/// is skipped after its first occurrence.
+pub fn plan_switcher_order(tiles: &[SwitcherTile], pinned: &[u64]) -> SwitcherOrderPlan {
+    let truncated = tiles.len() > MAX_WINDOWS || pinned.len() > MAX_PINNED_WINDOWS;
+    let examined = &tiles[..tiles.len().min(MAX_WINDOWS)];
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut unique: Vec<&SwitcherTile> = Vec::new();
+    for tile in examined {
+        if seen.insert(tile.window_id) {
+            unique.push(tile);
+        }
+    }
+
+    let mut plan = SwitcherOrderPlan {
+        tile_count: unique.len(),
+        truncated,
+        ..SwitcherOrderPlan::default()
+    };
+    for tile in &unique {
+        plan.window_count = plan.window_count.saturating_add(tile.group_count());
+        if tile.urgent {
+            plan.urgent_count = plan.urgent_count.saturating_add(1);
+        }
+        if tile.minimized {
+            plan.minimized_count = plan.minimized_count.saturating_add(1);
+        }
+    }
+
+    let mut placed = std::collections::BTreeSet::new();
+    let mut ordered: Vec<&SwitcherTile> = Vec::with_capacity(unique.len());
+    for pin in pinned.iter().take(MAX_PINNED_WINDOWS) {
+        if placed.contains(pin) {
+            continue;
+        }
+        if let Some(tile) = unique.iter().find(|t| t.window_id == *pin) {
+            placed.insert(*pin);
+            ordered.push(tile);
+            plan.pinned_applied = plan.pinned_applied.saturating_add(1);
+        }
+    }
+    for tile in unique.iter().filter(|t| t.urgent) {
+        if placed.insert(tile.window_id) {
+            ordered.push(tile);
+        }
+    }
+    for tile in &unique {
+        if placed.insert(tile.window_id) {
+            ordered.push(tile);
+        }
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for tile in &ordered {
+        for &b in tile.window_id.to_le_bytes().iter() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let flags =
+            u8::from(tile.urgent) | (u8::from(tile.minimized) << 1) | (u8::from(tile.sticky) << 2);
+        hash ^= u64::from(flags);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash ^= tile.group_count() as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    plan.digest = hash;
+    plan.order = ordered.iter().map(|t| t.window_id).collect();
+    plan
+}
+
+#[cfg(test)]
+mod switcher_order_plan_tests {
+    use super::*;
+
+    fn tile(id: u64, urgent: bool) -> SwitcherTile {
+        SwitcherTile {
+            window_id: id,
+            title: format!("window {id}"),
+            app: "app".into(),
+            workspace: Some(0),
+            sticky: false,
+            minimized: false,
+            urgent,
+            group_ids: vec![id],
+        }
+    }
+
+    #[test]
+    fn pinned_then_urgent_then_mru_order() {
+        let tiles = [tile(1, false), tile(2, true), tile(3, false), tile(4, true)];
+        let plan = plan_switcher_order(&tiles, &[3, 1]);
+        assert_eq!(plan.order, [3, 1, 2, 4]);
+        assert_eq!(plan.pinned_applied, 2);
+        assert_eq!(plan.urgent_count, 2);
+        assert_eq!(plan.position_of(2), Some(2));
+        assert_eq!(plan.position_of(99), None);
+        // No pins: urgent band still leads, MRU kept inside it.
+        assert_eq!(plan_switcher_order(&tiles, &[]).order, [2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn duplicate_unknown_and_repeated_tiles_are_ignored() {
+        let tiles = [tile(1, false), tile(1, true), tile(2, false)];
+        let plan = plan_switcher_order(&tiles, &[99, 2, 2, 1]);
+        assert_eq!(plan.order, [2, 1]);
+        assert_eq!(plan.tile_count, 2);
+        assert_eq!(plan.pinned_applied, 2);
+        assert_eq!(plan.urgent_count, 0, "first tile occurrence wins");
+    }
+
+    #[test]
+    fn digest_tracks_order_and_state_not_titles() {
+        let mut a = tile(1, false);
+        a.title = "secret document title".into();
+        let tiles = [a, tile(2, false)];
+        let plan = plan_switcher_order(&tiles, &[]);
+        let renamed = {
+            let mut t = tiles.clone();
+            t[0].title = "something else entirely".into();
+            plan_switcher_order(&t, &[])
+        };
+        assert_eq!(plan.digest, renamed.digest);
+        assert_ne!(plan.digest, plan_switcher_order(&tiles, &[2]).digest);
+        let mut urgent = tiles.clone();
+        urgent[1].urgent = true;
+        assert_ne!(plan.digest, plan_switcher_order(&urgent, &[]).digest);
+        assert!(
+            !format!("{plan:?}").contains("secret"),
+            "titles must not reach the plan"
+        );
+    }
+
+    #[test]
+    fn hostile_tile_and_pin_lists_are_capped() {
+        let tiles: Vec<_> = (0..10_000u64).map(|id| tile(id, id % 7 == 0)).collect();
+        let pins: Vec<u64> = (0..10_000u64).collect();
+        let plan = plan_switcher_order(&tiles, &pins);
+        assert!(plan.truncated);
+        assert_eq!(plan.tile_count, MAX_WINDOWS);
+        assert_eq!(plan.order.len(), MAX_WINDOWS);
+        assert_eq!(plan.pinned_applied, MAX_PINNED_WINDOWS);
+        assert_eq!(plan.order[..3], [0, 1, 2]);
+    }
+
+    #[test]
+    fn empty_input_plans_empty() {
+        let plan = plan_switcher_order(&[], &[1, 2]);
+        assert!(plan.order.is_empty());
+        assert_eq!(plan.tile_count, 0);
+        assert_eq!(plan.pinned_applied, 0);
+        assert!(!plan.truncated);
+    }
+}
