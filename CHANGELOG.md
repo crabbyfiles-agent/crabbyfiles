@@ -6,6 +6,16 @@ version (currently 0.2.0, pre-release).
 
 ## [Unreleased]
 
+### Wayland: windows appear on real compositors
+
+AI-assisted. No new dependencies.
+
+- The native Wayland client (`CRABBY_BACKEND=wayland`) sent
+  `xdg_surface` request 3 (`set_window_geometry`) where it
+  meant `ack_configure` (4), so no configure was ever
+  acknowledged and the window never mapped. The mock
+  compositor shared the constant, so tests passed.
+
 ### Notes: saved searches travel with markdown/ENEX export
 
 AI-assisted. No new dependencies.

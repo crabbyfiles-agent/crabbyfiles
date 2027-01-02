@@ -217,6 +217,10 @@ claim is made for current main.
   Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2027-01-01: **Wayland ack_configure opcode.** The native client
+  sent `xdg_surface` request 3 for `ack_configure` (4), so its
+  window never mapped on a real compositor. Fixed; checked on
+  headless Softcore and nested niri (both Smithay).
 - 2026-12-23: **Backup exclude-pattern glob verification (#917).** Added
   offline fixtures and a seeded reference matcher for single-pattern
   exclusions. Cases include malformed input and a literal trailing
