@@ -2701,3 +2701,505 @@ mod chief1011_tests {
         assert_eq!(st.ntp, Some(true));
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend capability/health digests and fallback planning (additive)
+//
+// Pure, bounded summaries for panel badges, diagnostics, and agent
+// planning. Outputs are counts, booleans, and static tool/category
+// names only: plan labels, argv values, and failure-reason strings
+// (which can carry caller text) are counted, never echoed. Scans are
+// capped so a hostile plan/outcome list cannot turn a digest into
+// unbounded work; truncation is disclosed, not hidden.
+// ---------------------------------------------------------------------
+
+/// Most outcomes one health digest scans.
+pub const MAX_DIGEST_OUTCOMES: usize = 512;
+/// Most alternatives (and steps per alternative) one plan digest scans.
+pub const MAX_DIGEST_PLAN_ALTERNATIVES: usize = 64;
+
+/// A settings domain with its own backend fallback chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendDomain {
+    Audio,
+    Radio,
+    Display,
+    DefaultApps,
+    TimeLocale,
+    Power,
+    Bluetooth,
+    Printing,
+    Network,
+    Desktop,
+}
+
+impl BackendDomain {
+    pub const ALL: [BackendDomain; 10] = [
+        BackendDomain::Audio,
+        BackendDomain::Radio,
+        BackendDomain::Display,
+        BackendDomain::DefaultApps,
+        BackendDomain::TimeLocale,
+        BackendDomain::Power,
+        BackendDomain::Bluetooth,
+        BackendDomain::Printing,
+        BackendDomain::Network,
+        BackendDomain::Desktop,
+    ];
+
+    pub fn category(self) -> &'static str {
+        match self {
+            BackendDomain::Audio => "audio",
+            BackendDomain::Radio => "radio",
+            BackendDomain::Display => "display",
+            BackendDomain::DefaultApps => "default-apps",
+            BackendDomain::TimeLocale => "time-locale",
+            BackendDomain::Power => "power",
+            BackendDomain::Bluetooth => "bluetooth",
+            BackendDomain::Printing => "printing",
+            BackendDomain::Network => "network",
+            BackendDomain::Desktop => "desktop",
+        }
+    }
+}
+
+/// Present tools for `domain` in preference order (the same order
+/// the planners try them). Absent tools are omitted, never invented;
+/// an empty result means the domain is stored-only on this machine.
+pub fn backend_fallback_order(caps: &Capabilities, domain: BackendDomain) -> Vec<&'static str> {
+    let chain: &[(&'static str, bool)] = match domain {
+        BackendDomain::Audio => &[
+            ("wpctl", caps.wpctl),
+            ("pactl", caps.pactl),
+            ("amixer", caps.amixer),
+        ],
+        BackendDomain::Radio => &[("nmcli", caps.nmcli), ("rfkill", caps.rfkill)],
+        BackendDomain::Display => &[
+            ("wlr-randr", caps.wlr_randr),
+            ("xrandr", caps.xrandr),
+            ("xset", caps.xset),
+        ],
+        BackendDomain::DefaultApps => &[("xdg-mime", caps.xdg_mime)],
+        BackendDomain::TimeLocale => &[
+            ("timedatectl", caps.timedatectl),
+            ("localectl", caps.localectl),
+        ],
+        BackendDomain::Power => &[
+            ("powerprofilesctl", caps.powerprofilesctl),
+            ("upower", caps.upower),
+        ],
+        BackendDomain::Bluetooth => &[("bluetoothctl", caps.bluetoothctl), ("rfkill", caps.rfkill)],
+        BackendDomain::Printing => &[("lpoptions", caps.lpoptions)],
+        BackendDomain::Network => &[("nmcli", caps.nmcli), ("ip", caps.ip)],
+        BackendDomain::Desktop => &[("gsettings", caps.gsettings)],
+    };
+    chain
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(tool, _)| *tool)
+        .collect()
+}
+
+/// Bounded counts over probed [`Capabilities`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendCapabilityDigest {
+    pub tools_total: usize,
+    pub tools_present: usize,
+    pub tools_missing: usize,
+    /// Domains with at least one present backend tool.
+    pub domains_covered: usize,
+    pub domains_total: usize,
+    pub audio_ready: bool,
+    pub radio_ready: bool,
+    pub display_ready: bool,
+}
+
+impl BackendCapabilityDigest {
+    pub fn category(&self) -> &'static str {
+        if self.tools_present == 0 {
+            "no-backends"
+        } else if self.domains_covered == self.domains_total {
+            "full-coverage"
+        } else if self.domains_covered * 2 >= self.domains_total {
+            "partial-coverage"
+        } else {
+            "minimal-coverage"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "settings backends {}: {}/{} tools present, {}/{} domains covered",
+            self.category(),
+            self.tools_present,
+            self.tools_total,
+            self.domains_covered,
+            self.domains_total,
+        )
+    }
+}
+
+/// Digest probed capabilities: fixed-size input, one pass.
+pub fn backend_capability_digest(caps: &Capabilities) -> BackendCapabilityDigest {
+    let present = [
+        caps.wpctl,
+        caps.pactl,
+        caps.amixer,
+        caps.nmcli,
+        caps.rfkill,
+        caps.xrandr,
+        caps.wlr_randr,
+        caps.xdg_mime,
+        caps.timedatectl,
+        caps.localectl,
+        caps.upower,
+        caps.ip,
+        caps.gsettings,
+        caps.powerprofilesctl,
+        caps.bluetoothctl,
+        caps.lpoptions,
+        caps.xset,
+    ];
+    let tools_present = present.iter().filter(|tool| **tool).count();
+    let domains_covered = BackendDomain::ALL
+        .iter()
+        .filter(|domain| !backend_fallback_order(caps, **domain).is_empty())
+        .count();
+    BackendCapabilityDigest {
+        tools_total: present.len(),
+        tools_present,
+        tools_missing: present.len() - tools_present,
+        domains_covered,
+        domains_total: BackendDomain::ALL.len(),
+        audio_ready: caps.audio_backend().is_some(),
+        radio_ready: caps.radio_backend().is_some(),
+        display_ready: caps.wlr_randr || caps.xrandr,
+    }
+}
+
+/// Bounded counts over past [`ApplyOutcome`]s. Failure reasons are
+/// counted, never echoed (they can carry caller-supplied text).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendHealthDigest {
+    pub outcomes_scanned: usize,
+    pub truncated: bool,
+    pub applied: usize,
+    pub stored_only: usize,
+    pub needs_confirmation: usize,
+}
+
+impl BackendHealthDigest {
+    /// Applied share of scanned outcomes; `None` when none scanned
+    /// (absence of attempts is not 0% or 100% health).
+    pub fn applied_percent(&self) -> Option<u32> {
+        if self.outcomes_scanned == 0 {
+            None
+        } else {
+            Some((self.applied * 100 / self.outcomes_scanned) as u32)
+        }
+    }
+
+    pub fn category(&self) -> &'static str {
+        if self.outcomes_scanned == 0 {
+            "no-attempts"
+        } else if self.stored_only == 0 && self.needs_confirmation == 0 {
+            "all-applied"
+        } else if self.applied == 0 {
+            "none-applied"
+        } else {
+            "mixed"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "settings backend health {}: {} applied, {} stored-only, {} awaiting confirmation{}",
+            self.category(),
+            self.applied,
+            self.stored_only,
+            self.needs_confirmation,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest outcomes in one capped pass.
+pub fn backend_health_digest(outcomes: &[ApplyOutcome]) -> BackendHealthDigest {
+    let mut digest = BackendHealthDigest {
+        truncated: outcomes.len() > MAX_DIGEST_OUTCOMES,
+        ..BackendHealthDigest::default()
+    };
+    for outcome in outcomes.iter().take(MAX_DIGEST_OUTCOMES) {
+        digest.outcomes_scanned += 1;
+        match outcome {
+            ApplyOutcome::Applied { .. } => digest.applied += 1,
+            ApplyOutcome::StoredOnly { .. } => digest.stored_only += 1,
+            ApplyOutcome::NeedsConfirmation => digest.needs_confirmation += 1,
+        }
+    }
+    digest
+}
+
+/// Bounded shape of one [`BackendPlan`]. The label and argv values
+/// are counted, never echoed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendPlanDigest {
+    pub alternatives_scanned: usize,
+    pub truncated: bool,
+    /// Alternatives with at least one non-empty argv step.
+    pub usable_alternatives: usize,
+    pub empty_alternatives: usize,
+    pub steps_scanned: usize,
+    pub confirmation_required: bool,
+}
+
+impl BackendPlanDigest {
+    /// A plan can apply only with a usable alternative; a vacuous
+    /// alternative ran no backend (same rule as `execute_plan`).
+    pub fn ready(&self) -> bool {
+        self.usable_alternatives > 0
+    }
+
+    pub fn category(&self) -> &'static str {
+        if self.alternatives_scanned == 0 {
+            "no-alternatives"
+        } else if !self.ready() {
+            "no-usable-alternative"
+        } else if self.confirmation_required {
+            "ready-needs-confirmation"
+        } else {
+            "ready"
+        }
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "settings backend plan {}: {} usable of {} alternatives, {} steps{}",
+            self.category(),
+            self.usable_alternatives,
+            self.alternatives_scanned,
+            self.steps_scanned,
+            if self.truncated { ", truncated" } else { "" },
+        )
+    }
+}
+
+/// Digest a plan in capped passes over alternatives and steps.
+pub fn backend_plan_digest(plan: &BackendPlan) -> BackendPlanDigest {
+    let mut digest = BackendPlanDigest {
+        truncated: plan.alternatives.len() > MAX_DIGEST_PLAN_ALTERNATIVES,
+        confirmation_required: plan.confirmation_required,
+        ..BackendPlanDigest::default()
+    };
+    for (_, steps) in plan.alternatives.iter().take(MAX_DIGEST_PLAN_ALTERNATIVES) {
+        digest.alternatives_scanned += 1;
+        if steps.len() > MAX_DIGEST_PLAN_ALTERNATIVES {
+            digest.truncated = true;
+        }
+        let scanned = steps.len().min(MAX_DIGEST_PLAN_ALTERNATIVES);
+        digest.steps_scanned += scanned;
+        // Usability is judged on the scanned prefix only when the
+        // alternative is over-cap: a non-empty step beyond the cap
+        // is disclosed via `truncated`, not silently credited.
+        if steps.iter().take(scanned).any(|step| !step.is_empty()) {
+            digest.usable_alternatives += 1;
+        } else {
+            digest.empty_alternatives += 1;
+        }
+    }
+    digest
+}
+
+#[cfg(test)]
+mod backend_digest_tests {
+    use super::*;
+
+    fn all_caps() -> Capabilities {
+        Capabilities {
+            wpctl: true,
+            pactl: true,
+            amixer: true,
+            nmcli: true,
+            rfkill: true,
+            xrandr: true,
+            wlr_randr: true,
+            xdg_mime: true,
+            timedatectl: true,
+            localectl: true,
+            upower: true,
+            ip: true,
+            gsettings: true,
+            powerprofilesctl: true,
+            bluetoothctl: true,
+            lpoptions: true,
+            xset: true,
+        }
+    }
+
+    #[test]
+    fn empty_capabilities_are_no_backends() {
+        let digest = backend_capability_digest(&Capabilities::default());
+        assert_eq!(digest.category(), "no-backends");
+        assert_eq!(digest.tools_present, 0);
+        assert_eq!(digest.tools_missing, digest.tools_total);
+        assert_eq!(digest.domains_covered, 0);
+        assert!(!digest.audio_ready && !digest.radio_ready && !digest.display_ready);
+    }
+
+    #[test]
+    fn full_capabilities_cover_every_domain() {
+        let digest = backend_capability_digest(&all_caps());
+        assert_eq!(digest.category(), "full-coverage");
+        assert_eq!(digest.tools_present, digest.tools_total);
+        assert_eq!(digest.domains_covered, digest.domains_total);
+        assert!(digest.summary_line().contains("full-coverage"));
+    }
+
+    #[test]
+    fn partial_capabilities_count_covered_domains() {
+        let caps = Capabilities {
+            wpctl: true,
+            nmcli: true,
+            ..Capabilities::default()
+        };
+        let digest = backend_capability_digest(&caps);
+        assert_eq!(digest.tools_present, 2);
+        // Audio, radio, and network domains each gain a backend.
+        assert_eq!(digest.domains_covered, 3);
+        assert_eq!(digest.category(), "minimal-coverage");
+        assert!(digest.audio_ready && digest.radio_ready && !digest.display_ready);
+    }
+
+    #[test]
+    fn fallback_order_is_preference_order_and_omits_absent() {
+        let caps = Capabilities {
+            pactl: true,
+            amixer: true,
+            rfkill: true,
+            xrandr: true,
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            backend_fallback_order(&caps, BackendDomain::Audio),
+            vec!["pactl", "amixer"]
+        );
+        assert_eq!(
+            backend_fallback_order(&caps, BackendDomain::Radio),
+            vec!["rfkill"]
+        );
+        assert_eq!(
+            backend_fallback_order(&caps, BackendDomain::Display),
+            vec!["xrandr"]
+        );
+        assert!(backend_fallback_order(&caps, BackendDomain::Printing).is_empty());
+        assert_eq!(BackendDomain::Audio.category(), "audio");
+        assert_eq!(BackendDomain::ALL.len(), 10);
+    }
+
+    #[test]
+    fn health_digest_empty_has_no_percent() {
+        let digest = backend_health_digest(&[]);
+        assert_eq!(digest.category(), "no-attempts");
+        assert_eq!(digest.applied_percent(), None);
+    }
+
+    #[test]
+    fn health_digest_counts_without_echoing_reasons() {
+        let marker = ["health", "marker", "value"].join("-");
+        let outcomes = vec![
+            ApplyOutcome::Applied { via: "wpctl" },
+            ApplyOutcome::Applied { via: "nmcli" },
+            ApplyOutcome::StoredOnly {
+                reason: marker.clone(),
+            },
+            ApplyOutcome::NeedsConfirmation,
+        ];
+        let digest = backend_health_digest(&outcomes);
+        assert_eq!(digest.category(), "mixed");
+        assert_eq!(digest.applied_percent(), Some(50));
+        assert!(!digest.summary_line().contains(&marker));
+        assert!(!format!("{digest:?}").contains(&marker));
+        let all = backend_health_digest(&[ApplyOutcome::Applied { via: "wpctl" }]);
+        assert_eq!(all.category(), "all-applied");
+        let none = backend_health_digest(&[ApplyOutcome::NeedsConfirmation]);
+        assert_eq!(none.category(), "none-applied");
+    }
+
+    #[test]
+    fn health_digest_caps_oversized_input() {
+        let outcomes = vec![ApplyOutcome::NeedsConfirmation; MAX_DIGEST_OUTCOMES + 25];
+        let digest = backend_health_digest(&outcomes);
+        assert!(digest.truncated);
+        assert_eq!(digest.outcomes_scanned, MAX_DIGEST_OUTCOMES);
+        assert_eq!(digest.needs_confirmation, MAX_DIGEST_OUTCOMES);
+    }
+
+    #[test]
+    fn plan_digest_counts_usable_and_empty_alternatives() {
+        let marker = ["plan", "marker", "value"].join("-");
+        let plan = BackendPlan {
+            id: "fixture",
+            label: marker.clone(),
+            alternatives: vec![
+                ("wpctl", vec![vec!["wpctl".into(), marker.clone()]]),
+                ("pactl", Vec::new()),
+                ("amixer", vec![Vec::new()]),
+            ],
+            confirmation_required: true,
+        };
+        let digest = backend_plan_digest(&plan);
+        assert!(digest.ready());
+        assert_eq!(digest.category(), "ready-needs-confirmation");
+        assert_eq!(digest.usable_alternatives, 1);
+        assert_eq!(digest.empty_alternatives, 2);
+        assert_eq!(digest.steps_scanned, 2);
+        assert!(!digest.summary_line().contains(&marker));
+        assert!(!format!("{digest:?}").contains(&marker));
+    }
+
+    #[test]
+    fn plan_digest_empty_and_vacuous_plans_are_not_ready() {
+        let empty = BackendPlan {
+            id: "empty",
+            label: "empty".into(),
+            alternatives: Vec::new(),
+            confirmation_required: false,
+        };
+        let digest = backend_plan_digest(&empty);
+        assert!(!digest.ready());
+        assert_eq!(digest.category(), "no-alternatives");
+        let vacuous = BackendPlan {
+            alternatives: vec![("wpctl", Vec::new())],
+            ..empty
+        };
+        assert_eq!(
+            backend_plan_digest(&vacuous).category(),
+            "no-usable-alternative"
+        );
+    }
+
+    #[test]
+    fn plan_digest_caps_oversized_alternatives_and_steps() {
+        let plan = BackendPlan {
+            id: "bulk",
+            label: "bulk".into(),
+            alternatives: (0..MAX_DIGEST_PLAN_ALTERNATIVES + 10)
+                .map(|_| {
+                    (
+                        "wpctl",
+                        vec![vec!["wpctl".into()]; MAX_DIGEST_PLAN_ALTERNATIVES + 3],
+                    )
+                })
+                .collect(),
+            confirmation_required: false,
+        };
+        let digest = backend_plan_digest(&plan);
+        assert!(digest.truncated);
+        assert_eq!(digest.alternatives_scanned, MAX_DIGEST_PLAN_ALTERNATIVES);
+        assert_eq!(
+            digest.steps_scanned,
+            MAX_DIGEST_PLAN_ALTERNATIVES * MAX_DIGEST_PLAN_ALTERNATIVES
+        );
+        assert_eq!(digest.category(), "ready");
+    }
+}
