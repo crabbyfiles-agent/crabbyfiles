@@ -4413,3 +4413,359 @@ mod path_echo_pin_tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 }
+
+// ---------------------------------------------------------- digest/planner
+
+/// Upper bound on profiles any digest/planner scan below
+/// will inspect, however large a forged settings value is.
+pub const MAX_GAMING_DIGEST_SCAN: usize = 256;
+
+/// Bounded, deterministic summary of the configured game and
+/// compat profiles. Totals come from lengths; per-profile
+/// counts scan at most [`MAX_GAMING_DIGEST_SCAN`] entries
+/// per list and say so via `scan_truncated`. No profile
+/// title or executable is echoed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamingProfileDigest {
+    pub games_total: usize,
+    pub compat_total: usize,
+    pub native_profiles: usize,
+    pub proton_profiles: usize,
+    pub wine_profiles: usize,
+    pub fps_overrides: usize,
+    pub game_mode_forced_on: usize,
+    pub game_mode_forced_off: usize,
+    pub discrete_gpu_games: usize,
+    pub duplicate_game_ids: usize,
+    pub invalid_game_ids: usize,
+    pub dangling_compat_refs: usize,
+    pub default_compat_known: bool,
+    pub validation_errors: usize,
+    pub scan_truncated: bool,
+}
+
+pub fn gaming_profile_digest(settings: &GamingSettings) -> GamingProfileDigest {
+    let mut digest = GamingProfileDigest {
+        games_total: settings.games.len(),
+        compat_total: settings.compat_profiles.len(),
+        native_profiles: 0,
+        proton_profiles: 0,
+        wine_profiles: 0,
+        fps_overrides: 0,
+        game_mode_forced_on: 0,
+        game_mode_forced_off: 0,
+        discrete_gpu_games: 0,
+        duplicate_game_ids: 0,
+        invalid_game_ids: 0,
+        dangling_compat_refs: 0,
+        default_compat_known: settings
+            .compat_profiles
+            .iter()
+            .take(MAX_GAMING_DIGEST_SCAN)
+            .any(|p| p.id == settings.default_compat_profile_id),
+        validation_errors: 0,
+        scan_truncated: settings.games.len() > MAX_GAMING_DIGEST_SCAN
+            || settings.compat_profiles.len() > MAX_GAMING_DIGEST_SCAN,
+    };
+    let mut compat_ids: Vec<&str> = Vec::new();
+    for profile in settings.compat_profiles.iter().take(MAX_GAMING_DIGEST_SCAN) {
+        match profile.runtime {
+            CompatRuntime::Native => digest.native_profiles += 1,
+            CompatRuntime::Proton => digest.proton_profiles += 1,
+            CompatRuntime::Wine => digest.wine_profiles += 1,
+        }
+        if !compat_ids.contains(&profile.id.as_str()) {
+            compat_ids.push(&profile.id);
+        }
+    }
+    let mut seen_ids: Vec<&str> = Vec::new();
+    for game in settings.games.iter().take(MAX_GAMING_DIGEST_SCAN) {
+        if seen_ids.contains(&game.id.as_str()) {
+            digest.duplicate_game_ids += 1;
+        } else {
+            seen_ids.push(&game.id);
+        }
+        if !is_slug(&game.id) {
+            digest.invalid_game_ids += 1;
+        }
+        if game.fps_override.is_some() {
+            digest.fps_overrides += 1;
+        }
+        match game.game_mode_override {
+            Some(true) => digest.game_mode_forced_on += 1,
+            Some(false) => digest.game_mode_forced_off += 1,
+            None => {}
+        }
+        if matches!(
+            game.gpu,
+            GpuPreference::Discrete | GpuPreference::HighPerformance
+        ) {
+            digest.discrete_gpu_games += 1;
+        }
+        if let Some(id) = &game.compat_profile_id {
+            if !compat_ids.contains(&id.as_str()) {
+                digest.dangling_compat_refs += 1;
+            }
+        }
+    }
+    // Full validation only on plausibly-sized configs; a
+    // forged flood is reported via scan_truncated instead of
+    // being walked end to end here.
+    if !digest.scan_truncated {
+        digest.validation_errors = settings.validate().len();
+    }
+    digest
+}
+
+/// One ordered step a session launch would need, in the
+/// order the integrator should perform them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamingSessionStep {
+    ValidateConfig,
+    ResolveCompatProfile,
+    EnableGameMode,
+    ApplyFpsCap,
+    ShowOverlay,
+    ArmCapture,
+    LaunchGame,
+}
+
+impl GamingSessionStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ValidateConfig => "Validate configuration",
+            Self::ResolveCompatProfile => "Resolve compatibility profile",
+            Self::EnableGameMode => "Enable game mode",
+            Self::ApplyFpsCap => "Apply FPS cap",
+            Self::ShowOverlay => "Show performance overlay",
+            Self::ArmCapture => "Arm capture",
+            Self::LaunchGame => "Launch game",
+        }
+    }
+}
+
+/// Readiness plan for one game session: whether it may
+/// proceed, what blocks it, and the ordered steps. This is
+/// a plan only; nothing is launched or toggled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamingReadinessPlan {
+    /// Sanitised echo: the id itself when slug-valid, else a
+    /// fixed placeholder. Never echoes titles/executables.
+    pub game_id_echo: String,
+    pub ready: bool,
+    pub steps: Vec<GamingSessionStep>,
+    pub blockers: Vec<&'static str>,
+    pub warnings: Vec<&'static str>,
+    pub effective_fps_cap: Option<u16>,
+    pub frame_interval_us: Option<u64>,
+    pub game_mode_wanted: bool,
+    /// Set when an input (refresh rate, oversized config)
+    /// was refused rather than trusted.
+    pub input_refused: bool,
+}
+
+/// Plan a session for `game_id` against the probed
+/// `backend`. A refresh rate of 0 or above 1000 Hz is
+/// refused (treated as unknown) instead of producing a
+/// nonsense cap; missing backends for features the config
+/// actually wants are blockers, unused ones are not.
+pub fn plan_gaming_session(
+    settings: &GamingSettings,
+    game_id: &str,
+    refresh_hz: Option<u16>,
+    backend: &BackendStatus,
+) -> GamingReadinessPlan {
+    let refresh_ok = refresh_hz.filter(|hz| (1..=1000).contains(hz));
+    let oversized = settings.games.len() > MAX_GAMING_DIGEST_SCAN
+        || settings.compat_profiles.len() > MAX_GAMING_DIGEST_SCAN;
+    let mut plan = GamingReadinessPlan {
+        game_id_echo: if is_slug(game_id) {
+            game_id.to_string()
+        } else {
+            "<invalid>".to_string()
+        },
+        ready: false,
+        steps: vec![GamingSessionStep::ValidateConfig],
+        blockers: Vec::new(),
+        warnings: Vec::new(),
+        effective_fps_cap: None,
+        frame_interval_us: None,
+        game_mode_wanted: false,
+        input_refused: refresh_ok != refresh_hz || oversized,
+    };
+    if oversized {
+        plan.blockers
+            .push("profile lists exceed the supported size");
+        return plan;
+    }
+    if !settings.validate().is_empty() {
+        plan.blockers.push("configuration fails validation");
+        return plan;
+    }
+    let Some(game) = settings.game(game_id) else {
+        plan.blockers.push("unknown game profile");
+        return plan;
+    };
+    plan.steps.push(GamingSessionStep::ResolveCompatProfile);
+    let compat_id = game
+        .compat_profile_id
+        .as_deref()
+        .unwrap_or(&settings.default_compat_profile_id);
+    let runtime = settings
+        .compat_profile(compat_id)
+        .map(|p| p.runtime)
+        .unwrap_or(CompatRuntime::Native);
+    if runtime != CompatRuntime::Native && !backend.proton_wine_launcher {
+        plan.blockers
+            .push("compatibility runtime launcher is unavailable");
+    }
+    plan.game_mode_wanted = game
+        .game_mode_override
+        .unwrap_or(settings.game_mode.enabled);
+    if plan.game_mode_wanted {
+        plan.steps.push(GamingSessionStep::EnableGameMode);
+        if !backend.game_mode_daemon {
+            plan.blockers.push("game mode daemon is unavailable");
+        }
+    }
+    plan.effective_fps_cap = game
+        .fps_override
+        .or_else(|| settings.fps_limiter.effective_fps(refresh_ok));
+    if let Some(fps) = plan.effective_fps_cap {
+        plan.frame_interval_us = Some(1_000_000 / u64::from(fps.max(1)));
+        plan.steps.push(GamingSessionStep::ApplyFpsCap);
+        if !backend.fps_limiter_enforcement {
+            plan.warnings
+                .push("FPS cap is advisory until limiter enforcement exists");
+        }
+        if refresh_ok.is_some_and(|hz| fps > hz) {
+            plan.warnings
+                .push("FPS cap exceeds the display refresh rate");
+        }
+    } else if settings.fps_limiter.mode != FpsLimitMode::Off {
+        plan.warnings
+            .push("refresh-relative FPS cap needs a known refresh rate");
+    }
+    if settings.overlay.enabled {
+        plan.steps.push(GamingSessionStep::ShowOverlay);
+        if !backend.overlay_renderer {
+            plan.warnings.push("overlay renderer is unavailable");
+        }
+    }
+    if settings.captures.enabled {
+        plan.steps.push(GamingSessionStep::ArmCapture);
+        if !backend.capture_encoder {
+            plan.warnings.push("capture encoder is unavailable");
+        }
+    }
+    if matches!(
+        game.gpu,
+        GpuPreference::Discrete | GpuPreference::HighPerformance
+    ) && !backend.gpu_switching
+    {
+        plan.warnings
+            .push("discrete GPU preference cannot be enforced yet");
+    }
+    plan.steps.push(GamingSessionStep::LaunchGame);
+    plan.ready = plan.blockers.is_empty();
+    plan
+}
+
+#[cfg(test)]
+mod digest_planner_tests {
+    use super::*;
+
+    fn game(id: &str) -> GameProfile {
+        GameProfile {
+            id: id.into(),
+            title: format!("Title {id}"),
+            executable: format!("{id}.exe"),
+            gpu: GpuPreference::Auto,
+            fps_override: None,
+            compat_profile_id: None,
+            game_mode_override: None,
+        }
+    }
+
+    fn full_backend() -> BackendStatus {
+        BackendStatus {
+            game_mode_daemon: true,
+            overlay_renderer: true,
+            capture_encoder: true,
+            gpu_switching: true,
+            controller_input: true,
+            proton_wine_launcher: true,
+            fps_limiter_enforcement: true,
+        }
+    }
+
+    #[test]
+    fn digest_counts_profiles_and_refs() {
+        let mut s = GamingSettings::default();
+        let mut a = game("alpha");
+        a.fps_override = Some(120);
+        a.game_mode_override = Some(true);
+        a.gpu = GpuPreference::Discrete;
+        let mut b = game("alpha");
+        b.compat_profile_id = Some("missing".into());
+        s.games = vec![a, b, game("Bad Id!")];
+        let d = gaming_profile_digest(&s);
+        assert_eq!(d.games_total, 3);
+        assert_eq!(d.duplicate_game_ids, 1);
+        assert_eq!(d.invalid_game_ids, 1);
+        assert_eq!(d.fps_overrides, 1);
+        assert_eq!(d.game_mode_forced_on, 1);
+        assert_eq!(d.discrete_gpu_games, 1);
+        assert_eq!(d.dangling_compat_refs, 1);
+        assert!(d.default_compat_known);
+        assert!(d.native_profiles >= 1);
+        assert!(!d.scan_truncated);
+    }
+
+    #[test]
+    fn digest_bounds_forged_flood() {
+        let mut s = GamingSettings::default();
+        s.games = (0..10_000).map(|i| game(&format!("g{i}"))).collect();
+        let d = gaming_profile_digest(&s);
+        assert_eq!(d.games_total, 10_000);
+        assert!(d.scan_truncated);
+        assert_eq!(d.validation_errors, 0, "flood must not be fully validated");
+    }
+
+    #[test]
+    fn readiness_ready_path_and_steps() {
+        let mut s = GamingSettings::default();
+        s.game_mode.enabled = true;
+        s.fps_limiter.mode = FpsLimitMode::Fixed;
+        s.fps_limiter.target_fps = 90;
+        s.games = vec![game("alpha")];
+        let plan = plan_gaming_session(&s, "alpha", Some(144), &full_backend());
+        assert!(plan.ready, "blockers: {:?}", plan.blockers);
+        assert_eq!(plan.effective_fps_cap, Some(90));
+        assert_eq!(plan.frame_interval_us, Some(1_000_000 / 90));
+        assert!(plan.game_mode_wanted);
+        assert_eq!(plan.steps.first(), Some(&GamingSessionStep::ValidateConfig));
+        assert_eq!(plan.steps.last(), Some(&GamingSessionStep::LaunchGame));
+    }
+
+    #[test]
+    fn readiness_blockers_warnings_and_refused_inputs() {
+        let mut s = GamingSettings::default();
+        s.game_mode.enabled = true;
+        s.overlay.enabled = true;
+        s.games = vec![game("alpha")];
+        let none = backend_status();
+        let plan = plan_gaming_session(&s, "alpha", Some(0), &none);
+        assert!(!plan.ready);
+        assert!(plan.input_refused, "0 Hz must be refused");
+        assert!(plan.blockers.iter().any(|b| b.contains("game mode")));
+        assert!(plan.warnings.iter().any(|w| w.contains("overlay")));
+        let unknown = plan_gaming_session(&s, "nope\n\u{1b}", Some(60), &full_backend());
+        assert!(!unknown.ready);
+        assert_eq!(unknown.game_id_echo, "<invalid>");
+        let mut flood = GamingSettings::default();
+        flood.games = (0..10_000).map(|i| game(&format!("g{i}"))).collect();
+        let plan = plan_gaming_session(&flood, "g0", Some(60), &full_backend());
+        assert!(!plan.ready && plan.input_refused);
+    }
+}

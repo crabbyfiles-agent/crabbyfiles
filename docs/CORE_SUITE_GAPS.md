@@ -162,11 +162,37 @@ nothing here claims real-Windows/Mac proof.
   `saved-searches` render state. Match counts and running
   a saved search respect the body-grant split (no body
   oracle without it). VM tests + headless renders only.
-- Still open: saved searches do not travel with markdown/
-  ENEX export or folder sync (notes only, stated in the
-  crate README); sidebar shows the first six (manager panel
-  pages all); no per-saved-search sort order or icon/colour;
-  real Windows/macOS/Wayland click/keyboard/AT proof owed
+- Closed (2027-01-01, chief lane): saved searches now
+  travel with whole-library export. Markdown export-all
+  writes a `crabby-saved-searches.md` sidecar (documented
+  front-matter `saved_search:` records in display order);
+  ENEX export carries them in a "Crabby Saved Searches"
+  marker note (readable ENML list plus a versioned
+  `crabby-saved-searches` extension element, so importers
+  without the extension still get a readable note).
+  Import restores them with fresh ids under the
+  store-loader rules (unique case-insensitive names,
+  clause-bearing bounded queries, 200 cap counting only
+  additions, sane timestamps): a corrupt, duplicate,
+  clauseless or over-cap record set refuses the whole
+  import before anything is inserted or written, names the
+  destination already has are skipped and reported (never
+  overwritten, so re-import is idempotent for searches),
+  and legacy exports without the sidecar/marker import
+  exactly as before. Importing never runs a query or
+  counts matches, so the body-grant split is preserved.
+  Single-note/notebook/live markdown exports are partial
+  by design and do not carry the library-wide searches.
+  VM tests only; no real Evernote import proof.
+- Still open: folder sync does not carry saved searches —
+  the v1 manifest has no saved-search sync identity,
+  clocks or tombstones and older builds refuse unknown
+  manifest records, so it needs a manifest version with
+  designed rename/delete/order merge rules (documented in
+  the crate README and `SYNC_DESIGN.md`); sidebar shows
+  the first six (manager panel pages all); no
+  per-saved-search sort order or icon/colour; real
+  Windows/macOS/Wayland click/keyboard/AT proof owed
   (see TESTING_BACKLOG).
 
 ## Office/Sheets text + information functions (2026-12-23, chief lane 4)
