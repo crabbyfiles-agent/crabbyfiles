@@ -1651,3 +1651,477 @@ mod chief1111_tests {
         assert_eq!(text.matches("task.b.name=").count(), 1);
     }
 }
+
+/// Additive scheduler digest, diff, and upcoming-run
+/// planners.
+///
+/// These planners only read a [`Scheduler`]; they never run
+/// anything and never echo a task name, program, or
+/// argument. Output is counts, trigger-kind tokens, valid
+/// task ids, and run times only, so a forged task list
+/// carrying secret-like arguments or control-laden names
+/// cannot leak or inject into a log or announcement
+/// surface through this module. The task slice is
+/// truncated to [`scheduler_digest_planners::MAX_SCANNED_TASKS`]
+/// entries before it is scanned, every text field is
+/// length-judged before validation can walk it, the first
+/// copy of an id claims it (matching the due/upcoming
+/// judgement), and membership is hash-based, so hostile
+/// input cannot force quadratic work or an unbounded scan.
+pub mod scheduler_digest_planners {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{
+        DateTime, MissedPolicy, Scheduler, Task, Trigger, MAX_ARGS, MAX_ARG_LEN, MAX_TASKS,
+    };
+
+    /// Most tasks scanned from any one list.
+    pub const MAX_SCANNED_TASKS: usize = MAX_TASKS;
+    /// Longest name judged before a task counts as invalid
+    /// without validation walking it (80 visible chars at
+    /// most 4 bytes each, plus slack).
+    pub const MAX_JUDGED_NAME_BYTES: usize = 512;
+    /// Most ids kept in any one diff sample list.
+    pub const MAX_DIFF_IDS: usize = 32;
+    /// Most upcoming runs ever planned.
+    pub const MAX_UPCOMING_RUNS: usize = 32;
+    /// Most announcement lines ever planned.
+    pub const MAX_ANNOUNCEMENT_LINES: usize = 8;
+
+    fn capped(tasks: &[Task]) -> &[Task] {
+        &tasks[..tasks.len().min(MAX_SCANNED_TASKS)]
+    }
+
+    /// Cheap shape gate before `Task::validate`: every
+    /// length is O(1), so a flood name/program/argument is
+    /// refused by length alone and validation never walks
+    /// it. Argument count is judged before any argument.
+    fn shape_plausible(task: &Task) -> bool {
+        task.id.len() <= 64
+            && task.name.len() <= MAX_JUDGED_NAME_BYTES
+            && task.program.len() <= 512
+            && task.args.len() <= MAX_ARGS
+            && task.args.iter().all(|arg| arg.len() <= MAX_ARG_LEN)
+    }
+
+    fn trigger_token(trigger: Trigger) -> &'static str {
+        match trigger {
+            Trigger::Daily { .. } => "daily",
+            Trigger::Weekly { .. } => "weekly",
+            Trigger::Monthly { .. } => "monthly",
+            Trigger::Interval { .. } => "interval",
+            Trigger::AtLogon => "logon",
+            Trigger::AtBoot => "boot",
+        }
+    }
+
+    const TRIGGER_TOKENS: [&str; 6] = ["daily", "weekly", "monthly", "interval", "logon", "boot"];
+
+    /// Valid first-copy tasks, in list order. An invalid or
+    /// implausible first copy still claims its id, so a
+    /// later enabled twin cannot shadow it.
+    fn valid_first_tasks(scheduler: &Scheduler) -> Vec<&Task> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        capped(&scheduler.tasks)
+            .iter()
+            .filter(|task| {
+                let first = task.id.len() <= 64 && seen.insert(task.id.as_str());
+                first && shape_plausible(task) && task.validate().is_ok()
+            })
+            .collect()
+    }
+
+    /// Counts-only digest of one scheduler at `now`.
+    /// `truncated` records that the list exceeded the scan
+    /// cap, so the counts are a bounded prefix rather than
+    /// the whole forged input. Due judgement mirrors
+    /// `due_tasks`: master switch on, task enabled, policy
+    /// catches up, and no valid recorded run covers the
+    /// most recent slot.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SchedulerDigest {
+        pub scanned: usize,
+        pub valid: usize,
+        pub enabled: usize,
+        pub disabled: usize,
+        pub invalid: usize,
+        pub duplicates: usize,
+        pub due: usize,
+        pub event_tasks: usize,
+        pub failed_last_runs: usize,
+        pub trigger_counts: [usize; 6],
+        pub master_enabled: bool,
+        pub truncated: bool,
+    }
+
+    impl SchedulerDigest {
+        /// Count for one trigger-kind token, 0 for unknown.
+        pub fn trigger_count(&self, token: &str) -> usize {
+            TRIGGER_TOKENS
+                .iter()
+                .position(|known| *known == token)
+                .map(|index| self.trigger_counts[index])
+                .unwrap_or(0)
+        }
+
+        /// One counts-only line; no task text is echoed.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "scheduler scanned={} valid={} enabled={} disabled={} \
+                 invalid={} duplicates={} due={} event={} \
+                 failed-last={} master={} truncated={}",
+                self.scanned,
+                self.valid,
+                self.enabled,
+                self.disabled,
+                self.invalid,
+                self.duplicates,
+                self.due,
+                self.event_tasks,
+                self.failed_last_runs,
+                u8::from(self.master_enabled),
+                u8::from(self.truncated),
+            )
+        }
+    }
+
+    /// Digest a scheduler under the caps above.
+    pub fn digest_scheduler(scheduler: &Scheduler, now: DateTime) -> SchedulerDigest {
+        let tasks = capped(&scheduler.tasks);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut digest = SchedulerDigest {
+            scanned: tasks.len(),
+            master_enabled: scheduler.enabled,
+            truncated: scheduler.tasks.len() > MAX_SCANNED_TASKS,
+            ..SchedulerDigest::default()
+        };
+        for task in tasks {
+            if task.id.len() > 64 || !seen.insert(task.id.as_str()) {
+                if task.id.len() <= 64 {
+                    digest.duplicates += 1;
+                } else {
+                    digest.invalid += 1;
+                }
+                continue;
+            }
+            if !shape_plausible(task) || task.validate().is_err() {
+                digest.invalid += 1;
+                continue;
+            }
+            digest.valid += 1;
+            if task.enabled {
+                digest.enabled += 1;
+            } else {
+                digest.disabled += 1;
+            }
+            if let Some(index) = TRIGGER_TOKENS
+                .iter()
+                .position(|token| *token == trigger_token(task.trigger))
+            {
+                digest.trigger_counts[index] += 1;
+            }
+            if matches!(task.trigger, Trigger::AtLogon | Trigger::AtBoot) {
+                if task.enabled {
+                    digest.event_tasks += 1;
+                }
+            }
+            if task.last_result.is_some_and(|code| code != 0) {
+                digest.failed_last_runs += 1;
+            }
+            if scheduler.enabled
+                && task.enabled
+                && task.missed == MissedPolicy::RunOnce
+                && now.is_valid()
+            {
+                if let Some(slot) = task.trigger.previous_run(now) {
+                    let already_ran = task
+                        .last_run
+                        .is_some_and(|run| run.is_valid() && run >= slot && run <= now);
+                    if !already_ran {
+                        digest.due += 1;
+                    }
+                }
+            }
+        }
+        digest
+    }
+
+    /// One planned upcoming run: valid id, trigger token,
+    /// and time only.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct UpcomingRun {
+        pub id: String,
+        pub trigger: &'static str,
+        pub when: DateTime,
+    }
+
+    /// Plan the soonest upcoming clock runs after `after`,
+    /// soonest first with id as the tiebreak. The limit is
+    /// capped before any list is materialized; event
+    /// triggers have no clock run and never appear. A
+    /// disabled master switch plans nothing.
+    pub fn plan_upcoming(scheduler: &Scheduler, after: DateTime, limit: usize) -> Vec<UpcomingRun> {
+        if !scheduler.enabled || !after.is_valid() {
+            return Vec::new();
+        }
+        let limit = limit.min(MAX_UPCOMING_RUNS);
+        let mut runs: Vec<UpcomingRun> = valid_first_tasks(scheduler)
+            .into_iter()
+            .filter_map(|task| {
+                task.next_run(after).map(|when| UpcomingRun {
+                    id: task.id.clone(),
+                    trigger: trigger_token(task.trigger),
+                    when,
+                })
+            })
+            .collect();
+        runs.sort_by(|a, b| {
+            a.when
+                .to_minutes()
+                .cmp(&b.when.to_minutes())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        runs.truncate(limit);
+        runs
+    }
+
+    /// Valid-task diff of two schedulers. Sample lists hold
+    /// valid ids only, sorted and capped; the totals are
+    /// exact within the scan caps. A task counts as changed
+    /// when its enabled flag, trigger, missed policy,
+    /// program, or arguments differ — last-run bookkeeping
+    /// alone is not a plan change. Invalid and duplicate
+    /// copies take no part, matching the digest.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SchedulerDiff {
+        pub added: Vec<String>,
+        pub removed: Vec<String>,
+        pub changed: Vec<String>,
+        pub added_total: usize,
+        pub removed_total: usize,
+        pub changed_total: usize,
+        pub unchanged: usize,
+        pub master_changed: bool,
+    }
+
+    impl SchedulerDiff {
+        pub fn is_empty(&self) -> bool {
+            self.added_total == 0
+                && self.removed_total == 0
+                && self.changed_total == 0
+                && !self.master_changed
+        }
+    }
+
+    fn sample(ids: &mut Vec<&str>) -> Vec<String> {
+        ids.sort_unstable();
+        ids.iter()
+            .take(MAX_DIFF_IDS)
+            .map(|id| (*id).to_string())
+            .collect()
+    }
+
+    fn plan_changed(before: &Task, after: &Task) -> bool {
+        before.enabled != after.enabled
+            || before.trigger != after.trigger
+            || before.missed != after.missed
+            || before.program != after.program
+            || before.args != after.args
+    }
+
+    /// Diff the valid first-copy tasks of two schedulers.
+    pub fn diff_schedulers(before: &Scheduler, after: &Scheduler) -> SchedulerDiff {
+        let before_map: HashMap<&str, &Task> = valid_first_tasks(before)
+            .into_iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        let after_map: HashMap<&str, &Task> = valid_first_tasks(after)
+            .into_iter()
+            .map(|task| (task.id.as_str(), task))
+            .collect();
+        let (mut added, mut removed, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        let mut unchanged = 0usize;
+        for (id, task) in &after_map {
+            match before_map.get(id) {
+                None => added.push(*id),
+                Some(old) if plan_changed(old, task) => changed.push(*id),
+                Some(_) => unchanged += 1,
+            }
+        }
+        for id in before_map.keys() {
+            if !after_map.contains_key(id) {
+                removed.push(*id);
+            }
+        }
+        SchedulerDiff {
+            added_total: added.len(),
+            removed_total: removed.len(),
+            changed_total: changed.len(),
+            added: sample(&mut added),
+            removed: sample(&mut removed),
+            changed: sample(&mut changed),
+            unchanged,
+            master_changed: before.enabled != after.enabled,
+        }
+    }
+
+    /// Bounded announcement lines for a digest: the summary
+    /// plus one line per condition a reviewer should see.
+    /// Counts and fixed labels only.
+    pub fn announcement_lines(digest: &SchedulerDigest) -> Vec<String> {
+        let mut lines = vec![digest.summary_line()];
+        if !digest.master_enabled && digest.enabled > 0 {
+            lines.push(format!(
+                "master switch is off; {} enabled tasks will not run",
+                digest.enabled
+            ));
+        }
+        if digest.due > 0 {
+            lines.push(format!("{} tasks are due to catch up", digest.due));
+        }
+        if digest.failed_last_runs > 0 {
+            lines.push(format!(
+                "{} tasks last finished with a failure",
+                digest.failed_last_runs
+            ));
+        }
+        if digest.invalid > 0 || digest.duplicates > 0 {
+            lines.push(format!(
+                "{} invalid and {} duplicate tasks were ignored",
+                digest.invalid, digest.duplicates
+            ));
+        }
+        if digest.truncated {
+            lines.push("counts cover a bounded prefix of the input".into());
+        }
+        lines.truncate(MAX_ANNOUNCEMENT_LINES);
+        lines
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::{DateTime, MissedPolicy, Scheduler, Task, Trigger};
+        use super::*;
+
+        fn task(id: &str, trigger: Trigger, enabled: bool) -> Task {
+            Task {
+                id: id.into(),
+                name: format!("Task {id}"),
+                program: "crabby-backup".into(),
+                args: vec!["--quiet".into()],
+                trigger,
+                enabled,
+                missed: MissedPolicy::RunOnce,
+                last_run: None,
+                last_result: None,
+            }
+        }
+
+        #[test]
+        fn digest_counts_due_event_and_trigger_kinds() {
+            let now = DateTime::new(2026, 12, 18, 10, 0).unwrap();
+            let mut failed = task("failed", Trigger::Daily { hour: 2, min: 0 }, true);
+            failed.last_run = Some(DateTime::new(2026, 12, 18, 2, 0).unwrap());
+            failed.last_result = Some(3);
+            let scheduler = Scheduler {
+                tasks: vec![
+                    task("backup", Trigger::Daily { hour: 9, min: 0 }, true),
+                    task("logon", Trigger::AtLogon, true),
+                    task("off", Trigger::Daily { hour: 9, min: 0 }, false),
+                    task("backup", Trigger::Daily { hour: 9, min: 0 }, true),
+                    failed,
+                ],
+                enabled: true,
+            };
+            let digest = digest_scheduler(&scheduler, now);
+            assert_eq!(digest.scanned, 5);
+            assert_eq!(digest.valid, 4);
+            assert_eq!(digest.enabled, 3);
+            assert_eq!(digest.disabled, 1);
+            assert_eq!(digest.duplicates, 1);
+            assert_eq!(digest.due, 1, "only the missed backup is due");
+            assert_eq!(digest.event_tasks, 1);
+            assert_eq!(digest.failed_last_runs, 1);
+            assert_eq!(digest.trigger_count("daily"), 3);
+            assert_eq!(digest.trigger_count("logon"), 1);
+            assert_eq!(digest.trigger_count("bogus"), 0);
+            assert!(!digest.truncated);
+            let lines = announcement_lines(&digest);
+            assert!(lines.len() <= MAX_ANNOUNCEMENT_LINES);
+            assert!(!format!("{lines:?}").contains("crabby-backup"));
+        }
+
+        #[test]
+        fn upcoming_and_diff_plan_only_valid_first_copies() {
+            let after = DateTime::new(2026, 12, 18, 10, 0).unwrap();
+            let before = Scheduler {
+                tasks: vec![
+                    task("later", Trigger::Daily { hour: 18, min: 0 }, true),
+                    task("soon", Trigger::Daily { hour: 11, min: 0 }, true),
+                    task("gone", Trigger::Daily { hour: 12, min: 0 }, true),
+                    task("logon", Trigger::AtLogon, true),
+                ],
+                enabled: true,
+            };
+            let runs = plan_upcoming(&before, after, usize::MAX);
+            assert_eq!(
+                runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+                vec!["soon", "gone", "later"],
+                "event tasks never plan a clock run"
+            );
+            assert_eq!(runs[0].trigger, "daily");
+            assert_eq!(plan_upcoming(&before, after, 2).len(), 2);
+            let mut changed_soon = task("soon", Trigger::Daily { hour: 11, min: 30 }, true);
+            changed_soon.last_run = Some(after);
+            let after_sched = Scheduler {
+                tasks: vec![
+                    task("later", Trigger::Daily { hour: 18, min: 0 }, true),
+                    changed_soon,
+                    task("new", Trigger::AtBoot, true),
+                    task("logon", Trigger::AtLogon, true),
+                ],
+                enabled: false,
+            };
+            let diff = diff_schedulers(&before, &after_sched);
+            assert_eq!(diff.added, vec!["new".to_string()]);
+            assert_eq!(diff.removed, vec!["gone".to_string()]);
+            assert_eq!(diff.changed, vec!["soon".to_string()]);
+            assert_eq!(diff.unchanged, 2);
+            assert!(diff.master_changed && !diff.is_empty());
+            assert!(plan_upcoming(&after_sched, after, 8).is_empty());
+            assert!(diff_schedulers(&before, &before).is_empty());
+        }
+
+        #[test]
+        fn flood_forged_tasks_are_capped_and_never_echoed() {
+            let now = DateTime::new(2026, 12, 18, 10, 0).unwrap();
+            let mut secret = task("secret", Trigger::Daily { hour: 9, min: 0 }, true);
+            secret.args = vec![format!("token={}", "x".repeat(100_000))];
+            let mut flood_name = task("flood", Trigger::Daily { hour: 9, min: 0 }, true);
+            flood_name.name = "n".repeat(100_000);
+            let mut tasks = vec![
+                task("good", Trigger::Daily { hour: 9, min: 0 }, true),
+                secret,
+                flood_name,
+            ];
+            for _ in 0..20_000 {
+                tasks.push(task("good", Trigger::Daily { hour: 9, min: 0 }, true));
+            }
+            let scheduler = Scheduler {
+                tasks,
+                enabled: true,
+            };
+            let digest = digest_scheduler(&scheduler, now);
+            assert_eq!(digest.scanned, MAX_SCANNED_TASKS);
+            assert!(digest.truncated);
+            assert_eq!(digest.valid, 1);
+            assert_eq!(digest.invalid, 2);
+            assert_eq!(digest.duplicates, MAX_SCANNED_TASKS - 3);
+            let summary = digest.summary_line();
+            assert!(summary.len() < 200, "{summary}");
+            assert!(!summary.contains("token"));
+            assert!(!format!("{:?}", announcement_lines(&digest)).contains("token"));
+            assert_eq!(plan_upcoming(&scheduler, now, usize::MAX).len(), 1);
+        }
+    }
+}

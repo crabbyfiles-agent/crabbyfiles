@@ -1306,3 +1306,402 @@ mod group_move_tests {
         assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }));
     }
 }
+
+// ---------------------------------------------------------------- scope: layout digest, diff, alignment
+
+/// Which edge a selection aligns to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Whole-surface summary for status/settings UI: occupancy,
+/// free space, used extent, and structural health, derived
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayoutDigest {
+    pub icons: usize,
+    pub visible: usize,
+    pub overflow: usize,
+    /// Visible grid capacity in cells (clamped dimensions).
+    pub capacity_cells: u64,
+    /// Unoccupied visible cells.
+    pub free_cells: u64,
+    /// Visible occupancy in permille (0..=1000).
+    pub occupancy_permille: u32,
+    /// Bounding box over every placed icon, overflow
+    /// included; `None` when the desktop is empty.
+    pub bounds: Option<(Cell, Cell)>,
+    /// Extra icons sharing a cell with an earlier icon.
+    pub duplicate_cells: usize,
+    pub meta_missing: usize,
+}
+
+/// Difference between two layouts (e.g. before/after a
+/// reconcile, or persisted vs live), name-sorted throughout
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayoutDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub moved: Vec<IconMove>,
+    pub unchanged: usize,
+    /// Grid size, mode, sort, or visibility differs.
+    pub settings_changed: bool,
+    /// `other.len() - self.len()`, signed.
+    pub icon_delta: i64,
+}
+
+impl LayoutDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.moved.is_empty()
+            && !self.settings_changed
+    }
+}
+
+impl DesktopLayout {
+    pub fn digest(&self) -> LayoutDigest {
+        let (cols, rows) = self.search_dims();
+        let capacity = u64::from(cols).saturating_mul(u64::from(rows));
+        let mut digest = LayoutDigest {
+            icons: self.cells.len(),
+            capacity_cells: capacity,
+            ..LayoutDigest::default()
+        };
+        let mut occupied_visible: BTreeSet<Cell> = BTreeSet::new();
+        let mut seen: BTreeSet<Cell> = BTreeSet::new();
+        let mut bounds: Option<(Cell, Cell)> = None;
+        for (name, cell) in &self.cells {
+            if self.in_bounds(*cell) {
+                digest.visible += 1;
+                occupied_visible.insert(*cell);
+            } else {
+                digest.overflow += 1;
+            }
+            if !seen.insert(*cell) {
+                digest.duplicate_cells += 1;
+            }
+            if !self.meta.contains_key(name) {
+                digest.meta_missing += 1;
+            }
+            bounds = Some(match bounds {
+                None => (*cell, *cell),
+                Some((lo, hi)) => (
+                    Cell {
+                        col: lo.col.min(cell.col),
+                        row: lo.row.min(cell.row),
+                    },
+                    Cell {
+                        col: hi.col.max(cell.col),
+                        row: hi.row.max(cell.row),
+                    },
+                ),
+            });
+        }
+        digest.free_cells = capacity.saturating_sub(occupied_visible.len() as u64);
+        digest.occupancy_permille = if capacity == 0 {
+            0
+        } else {
+            ((occupied_visible.len() as u64).saturating_mul(1000) / capacity).min(1000) as u32
+        };
+        digest.bounds = bounds;
+        digest
+    }
+
+    /// Up to `limit` free visible cells in column-major
+    /// order, for "place next N icons" previews. `limit` is
+    pub fn free_cells(&self, limit: usize) -> Vec<Cell> {
+        let limit = limit.min(MAX_ICONS);
+        let occupied: BTreeSet<Cell> = self.cells.values().copied().collect();
+        let (cols, rows) = self.search_dims();
+        let mut out = Vec::with_capacity(limit.min(64));
+        for col in 0..cols {
+            for row in 0..rows {
+                if out.len() >= limit {
+                    return out;
+                }
+                let cell = Cell { col, row };
+                if !occupied.contains(&cell) {
+                    out.push(cell);
+                }
+            }
+        }
+        out
+    }
+
+    /// Diff from `self` (before) to `other` (after).
+    pub fn diff_to(&self, other: &DesktopLayout) -> LayoutDiff {
+        let mut diff = LayoutDiff {
+            settings_changed: self.cols != other.cols
+                || self.rows != other.rows
+                || self.mode != other.mode
+                || self.sort != other.sort
+                || self.show_icons != other.show_icons,
+            icon_delta: other.cells.len() as i64 - self.cells.len() as i64,
+            ..LayoutDiff::default()
+        };
+        for (name, cell) in &other.cells {
+            match self.cells.get(name) {
+                None => diff.added.push(name.clone()),
+                Some(from) if from != cell => diff.moved.push(IconMove {
+                    name: name.clone(),
+                    from: *from,
+                    to: *cell,
+                }),
+                Some(_) => diff.unchanged += 1,
+            }
+        }
+        for name in self.cells.keys() {
+            if !other.cells.contains_key(name) {
+                diff.removed.push(name.clone());
+            }
+        }
+        diff
+    }
+
+    /// Plan aligning a selection to one edge of its own
+    /// bounding box (the context-menu "align left/top/..."
+    pub fn plan_align(
+        &self,
+        names: &[&str],
+        edge: AlignEdge,
+    ) -> Result<Vec<IconMove>, LayoutError> {
+        if self.mode == ArrangeMode::AutoArrange {
+            return Err(LayoutError::AutoArrangeOwnsPlacement);
+        }
+        if names.len() > MAX_ICONS {
+            return Err(LayoutError::CapacityFull);
+        }
+        let moving: BTreeSet<&str> = names.iter().copied().collect();
+        let mut cells: Vec<(&str, Cell)> = Vec::with_capacity(moving.len());
+        for name in &moving {
+            cells.push((name, self.cell_of(name).ok_or(LayoutError::UnknownIcon)?));
+        }
+        if cells.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target_col = match edge {
+            AlignEdge::Left => cells.iter().map(|(_, c)| c.col).min(),
+            AlignEdge::Right => cells.iter().map(|(_, c)| c.col).max(),
+            _ => None,
+        };
+        let target_row = match edge {
+            AlignEdge::Top => cells.iter().map(|(_, c)| c.row).min(),
+            AlignEdge::Bottom => cells.iter().map(|(_, c)| c.row).max(),
+            _ => None,
+        };
+        let mut moves = Vec::new();
+        for (name, from) in &cells {
+            let to = Cell {
+                col: target_col.unwrap_or(from.col),
+                row: target_row.unwrap_or(from.row),
+            };
+            if !self.in_bounds(to) {
+                return Err(LayoutError::OutOfBounds);
+            }
+            if to != *from {
+                moves.push(IconMove {
+                    name: (*name).to_string(),
+                    from: *from,
+                    to,
+                });
+            }
+        }
+        // Only icons with legs vacate their cells; a selected
+        // icon already on the edge stays put, so landing on
+        // it is a collision like any other.
+        let leg_names: BTreeSet<&str> = moves.iter().map(|m| m.name.as_str()).collect();
+        self.check_group_targets(&leg_names, &moves)?;
+        Ok(moves)
+    }
+
+    /// Apply alignment legs from [`DesktopLayout::plan_align`]
+    /// atomically, re-validating against the current layout
+    pub fn apply_align(&mut self, moves: &[IconMove]) -> Result<usize, LayoutError> {
+        if self.mode == ArrangeMode::AutoArrange {
+            return Err(LayoutError::AutoArrangeOwnsPlacement);
+        }
+        if moves.len() > MAX_ICONS {
+            return Err(LayoutError::CapacityFull);
+        }
+        let moving: BTreeSet<&str> = moves.iter().map(|m| m.name.as_str()).collect();
+        if moving.len() != moves.len() {
+            return Err(LayoutError::DuplicateIcon);
+        }
+        for m in moves {
+            if self.cell_of(&m.name) != Some(m.from) {
+                return Err(LayoutError::UnknownIcon);
+            }
+            if !self.in_bounds(m.to) {
+                return Err(LayoutError::OutOfBounds);
+            }
+        }
+        self.check_group_targets(&moving, moves)?;
+        for m in moves {
+            self.cells.remove(&m.name);
+        }
+        for m in moves {
+            self.cells.insert(m.name.clone(), m.to);
+        }
+        Ok(moves.len())
+    }
+
+    /// Plan and apply an alignment in one call.
+    pub fn align(&mut self, names: &[&str], edge: AlignEdge) -> Result<usize, LayoutError> {
+        let moves = self.plan_align(names, edge)?;
+        self.apply_align(&moves)
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+
+    /// a(0,0) b(2,1) c(2,3) on a 4x4 grid.
+    fn layout() -> DesktopLayout {
+        let mut l = DesktopLayout::new(4, 4);
+        for n in ["a", "b", "c"] {
+            l.add(meta(n)).unwrap();
+        }
+        l.move_to("b", Cell { col: 2, row: 1 }).unwrap();
+        l.move_to("c", Cell { col: 2, row: 3 }).unwrap();
+        l
+    }
+
+    #[test]
+    fn digest_and_free_cells() {
+        let l = layout();
+        let d = l.digest();
+        assert_eq!((d.icons, d.visible, d.overflow), (3, 3, 0));
+        assert_eq!(d.capacity_cells, 16);
+        assert_eq!(d.free_cells, 13);
+        assert_eq!(d.occupancy_permille, 187);
+        assert_eq!(
+            d.bounds,
+            Some((Cell { col: 0, row: 0 }, Cell { col: 2, row: 3 }))
+        );
+        assert_eq!(
+            l.free_cells(3),
+            vec![
+                Cell { col: 0, row: 1 },
+                Cell { col: 0, row: 2 },
+                Cell { col: 0, row: 3 }
+            ]
+        );
+        assert!(l.free_cells(0).is_empty());
+        // Empty and forged-dimension layouts stay bounded.
+        let empty = DesktopLayout::new(2, 2);
+        assert_eq!(empty.digest().bounds, None);
+        assert_eq!(empty.digest().occupancy_permille, 0);
+        let mut forged = layout();
+        forged.cols = u32::MAX;
+        forged.rows = 0;
+        assert_eq!(forged.digest().capacity_cells, 0);
+        assert!(forged.free_cells(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn diff_reports_added_removed_moved_and_settings() {
+        let before = layout();
+        let mut after = before.clone();
+        after.move_to("a", Cell { col: 1, row: 0 }).unwrap();
+        after.remove("c");
+        after.add(meta("d")).unwrap();
+        after.show_icons = false;
+        let diff = before.diff_to(&after);
+        assert_eq!(diff.added, ["d"]);
+        assert_eq!(diff.removed, ["c"]);
+        assert_eq!(diff.moved.len(), 1);
+        assert_eq!(diff.moved[0].name, "a");
+        assert_eq!(diff.unchanged, 1);
+        assert!(diff.settings_changed);
+        assert_eq!(diff.icon_delta, 0);
+        assert!(!diff.is_empty());
+        assert!(before.diff_to(&before.clone()).is_empty());
+        let empty = DesktopLayout::new(4, 4);
+        assert_eq!(empty.diff_to(&before).icon_delta, 3);
+        assert_eq!(before.diff_to(&empty).icon_delta, -3);
+    }
+
+    #[test]
+    fn align_moves_to_selection_edge_atomically() {
+        let mut l = layout();
+        // Align left: b and c join a's column, rows kept.
+        let moves = l
+            .plan_align(&["c", "a", "b", "b"], AlignEdge::Left)
+            .unwrap();
+        assert_eq!(moves.len(), 2, "a already on the edge, dup counted once");
+        assert_eq!(l.apply_align(&moves), Ok(2));
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 0, row: 1 }));
+        assert_eq!(l.cell_of("c"), Some(Cell { col: 0, row: 3 }));
+        // One-call form, other edges.
+        l.move_to("c", Cell { col: 3, row: 3 }).unwrap();
+        assert_eq!(l.align(&["b", "c"], AlignEdge::Right), Ok(1));
+        assert_eq!(l.cell_of("b"), Some(Cell { col: 3, row: 1 }));
+        // Aligning the whole column to the bottom would stack
+        // a and b onto c's stationary cell: refused whole.
+        assert_eq!(
+            l.plan_align(&["a", "b", "c"], AlignEdge::Bottom),
+            Err(LayoutError::CellOccupied)
+        );
+        assert_eq!(l.align(&[], AlignEdge::Top), Ok(0));
+        assert_eq!(
+            l.plan_align(&["ghost"], AlignEdge::Top),
+            Err(LayoutError::UnknownIcon)
+        );
+        let many = vec!["a"; MAX_ICONS + 1];
+        assert_eq!(
+            l.plan_align(&many, AlignEdge::Top),
+            Err(LayoutError::CapacityFull)
+        );
+    }
+
+    #[test]
+    fn align_refuses_collisions_stale_legs_and_auto_arrange() {
+        // a and b share a row: aligning left stacks them.
+        let mut l = DesktopLayout::new(4, 4);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        l.move_to("b", Cell { col: 2, row: 0 }).unwrap();
+        assert_eq!(
+            l.plan_align(&["a", "b"], AlignEdge::Left),
+            Err(LayoutError::CellOccupied)
+        );
+        // Collision with an icon outside the selection.
+        let mut l = layout();
+        l.move_to("a", Cell { col: 0, row: 1 }).unwrap();
+        assert_eq!(
+            l.plan_align(&["a", "c"], AlignEdge::Right),
+            Err(LayoutError::CellOccupied),
+            "a would land on b"
+        );
+        // Stale leg: icon moved after planning.
+        let mut l = layout();
+        let moves = l.plan_align(&["a", "b"], AlignEdge::Left).unwrap();
+        l.move_to("b", Cell { col: 3, row: 1 }).unwrap();
+        assert_eq!(l.apply_align(&moves), Err(LayoutError::UnknownIcon));
+        assert_eq!(l.cell_of("a"), Some(Cell { col: 0, row: 0 }), "a untouched");
+        // Auto-arrange owns placement.
+        l.set_mode(ArrangeMode::AutoArrange);
+        assert_eq!(
+            l.plan_align(&["a"], AlignEdge::Left),
+            Err(LayoutError::AutoArrangeOwnsPlacement)
+        );
+        assert_eq!(
+            l.apply_align(&[]),
+            Err(LayoutError::AutoArrangeOwnsPlacement)
+        );
+    }
+}

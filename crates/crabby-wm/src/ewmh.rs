@@ -1496,6 +1496,277 @@ pub(crate) mod linux {
     }
 }
 
+// ---------- snapshot digest / diff planner (pure) ----------
+
+/// Desktop bound for digest planning: the reader only ever
+/// publishes a plausible count in `1..=64`, so a forged
+/// snapshot claiming more is refused whole, not summarised.
+pub const MAX_DIGEST_DESKTOPS: usize = 64;
+
+/// Content-free digest of one supported snapshot: counts and
+/// a hash over ids/flags/geometry/text *lengths* only. Title,
+/// app, desktop-name and WM-name contents never enter the
+/// digest, so it can be logged or compared for change
+/// detection without carrying user content into a log line.
+/// `per_desktop` has one entry per known desktop (empty when
+/// the count is unknown); sticky and unknown-desktop windows
+/// are counted separately and never folded into a desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EwmhSnapshotDigest {
+    pub hash: u64,
+    pub windows: usize,
+    pub active_window: Option<u64>,
+    pub current_desktop: Option<usize>,
+    pub desktop_count: Option<usize>,
+    pub per_desktop: Vec<usize>,
+    pub sticky: usize,
+    pub unknown_desktop: usize,
+    pub minimized: usize,
+    pub maximized: usize,
+    pub fullscreen: usize,
+    pub always_on_top: usize,
+    pub urgent: usize,
+    pub with_geometry: usize,
+    pub with_pid: usize,
+}
+
+/// FNV-1a style mixing for digest fields. Not cryptographic;
+/// it only needs to change when a digested field changes.
+fn digest_mix(hash: u64, value: u64) -> u64 {
+    let mut hash = hash;
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn digest_mix_bool(hash: u64, value: bool) -> u64 {
+    digest_mix(hash, u64::from(value))
+}
+
+fn digest_mix_opt(hash: u64, value: Option<u64>) -> u64 {
+    match value {
+        Some(v) => digest_mix(digest_mix(hash, 1), v),
+        None => digest_mix(hash, 0),
+    }
+}
+
+/// Digest one snapshot, or `None` when it is not trustworthy
+/// enough to summarise: unsupported (bare X), over the window
+/// cap, duplicate/zero/out-of-32-bit ids, an active window
+/// absent from the list, an implausible desktop count or
+/// current desktop, a sticky window also claiming a numbered
+/// desktop, over-cap name/workarea/state-atom lists, or
+/// implausible geometry. Caps are checked by length before
+/// any per-element scan, and the scan itself is one linear
+/// pass with a hash set for duplicate ids — never quadratic
+/// on a forged list. Fail closed: a partial digest of a
+/// corrupt snapshot would read as authoritative change data.
+pub fn snapshot_digest(snap: &EwmhSnapshot) -> Option<EwmhSnapshotDigest> {
+    if !snap.supported
+        || snap.windows.len() > MAX_EWMH_WINDOWS
+        || snap.desktop_names.len() > MAX_DIGEST_DESKTOPS
+        || snap.workareas.len() > MAX_DIGEST_DESKTOPS
+    {
+        return None;
+    }
+    if let Some(count) = snap.desktop_count {
+        if !(1..=MAX_DIGEST_DESKTOPS).contains(&count) {
+            return None;
+        }
+    }
+    if let Some(current) = snap.current_desktop {
+        let bound = snap.desktop_count.unwrap_or(MAX_DIGEST_DESKTOPS);
+        if current >= bound {
+            return None;
+        }
+    }
+    if snap
+        .active_window
+        .is_some_and(|id| id == 0 || id > u64::from(u32::MAX))
+    {
+        return None;
+    }
+    let mut digest = EwmhSnapshotDigest {
+        hash: 0xcbf2_9ce4_8422_2325,
+        windows: snap.windows.len(),
+        active_window: snap.active_window,
+        current_desktop: snap.current_desktop,
+        desktop_count: snap.desktop_count,
+        per_desktop: vec![0; snap.desktop_count.unwrap_or(0)],
+        sticky: 0,
+        unknown_desktop: 0,
+        minimized: 0,
+        maximized: 0,
+        fullscreen: 0,
+        always_on_top: 0,
+        urgent: 0,
+        with_geometry: 0,
+        with_pid: 0,
+    };
+    let mut hash = digest.hash;
+    hash = digest_mix_opt(hash, snap.active_window);
+    hash = digest_mix_opt(hash, snap.current_desktop.map(|d| d as u64));
+    hash = digest_mix_opt(hash, snap.desktop_count.map(|d| d as u64));
+    hash = digest_mix(hash, snap.desktop_names.len() as u64);
+    for area in &snap.workareas {
+        if !(1..=16384).contains(&area.w) || !(1..=16384).contains(&area.h) {
+            return None;
+        }
+        hash = digest_mix(hash, area.x as i64 as u64);
+        hash = digest_mix(hash, area.y as i64 as u64);
+        hash = digest_mix(hash, area.w as u64);
+        hash = digest_mix(hash, area.h as u64);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut active_seen = snap.active_window.is_none();
+    for win in &snap.windows {
+        if win.id == 0 || win.id > u64::from(u32::MAX) || !seen.insert(win.id) {
+            return None;
+        }
+        if win.state_atoms.len() > MAX_STATE_ATOMS
+            || win.title.len() > 4096
+            || win.app.len() > 4096
+            || win.state_atoms.iter().any(|atom| atom.len() > 128)
+        {
+            return None;
+        }
+        if win.sticky && win.desktop.is_some() {
+            return None;
+        }
+        if let Some(desktop) = win.desktop {
+            let bound = snap.desktop_count.unwrap_or(MAX_DIGEST_DESKTOPS);
+            if desktop >= bound {
+                return None;
+            }
+            if let Some(slot) = digest.per_desktop.get_mut(desktop) {
+                *slot += 1;
+            }
+        } else if win.sticky {
+            digest.sticky += 1;
+        } else {
+            digest.unknown_desktop += 1;
+        }
+        if win
+            .wm_state
+            .is_some_and(|state| !matches!(state, 0 | 1 | 3))
+        {
+            return None;
+        }
+        if let Some(rect) = win.rect {
+            if !(1..=16384).contains(&rect.w)
+                || !(1..=16384).contains(&rect.h)
+                || rect.x.unsigned_abs() > 32768
+                || rect.y.unsigned_abs() > 32768
+            {
+                return None;
+            }
+            digest.with_geometry += 1;
+        }
+        digest.minimized += usize::from(win.minimized);
+        digest.maximized += usize::from(win.maximized);
+        digest.fullscreen += usize::from(win.fullscreen);
+        digest.always_on_top += usize::from(win.always_on_top);
+        digest.urgent += usize::from(win.urgent);
+        digest.with_pid += usize::from(win.pid.is_some());
+        active_seen |= snap.active_window == Some(win.id);
+        hash = digest_mix(hash, win.id);
+        hash = digest_mix_opt(hash, win.desktop.map(|d| d as u64));
+        hash = digest_mix_bool(hash, win.sticky);
+        hash = digest_mix_bool(hash, win.minimized);
+        hash = digest_mix_bool(hash, win.maximized);
+        hash = digest_mix_bool(hash, win.fullscreen);
+        hash = digest_mix_bool(hash, win.always_on_top);
+        hash = digest_mix_bool(hash, win.urgent);
+        hash = digest_mix_bool(hash, win.pid.is_some());
+        hash = digest_mix_opt(hash, win.wm_state.map(u64::from));
+        hash = digest_mix(hash, win.title.len() as u64);
+        hash = digest_mix(hash, win.app.len() as u64);
+        hash = digest_mix(hash, win.state_atoms.len() as u64);
+        for atom in &win.state_atoms {
+            hash = digest_mix(hash, atom.len() as u64);
+        }
+        match win.rect {
+            Some(rect) => {
+                hash = digest_mix(hash, 1);
+                hash = digest_mix(hash, rect.x as i64 as u64);
+                hash = digest_mix(hash, rect.y as i64 as u64);
+                hash = digest_mix(hash, rect.w as u64);
+                hash = digest_mix(hash, rect.h as u64);
+            }
+            None => hash = digest_mix(hash, 0),
+        }
+    }
+    if !active_seen {
+        return None;
+    }
+    digest.hash = hash;
+    Some(digest)
+}
+
+/// Id-level difference between two snapshots. Only ids and
+/// change flags leave this planner; a window whose title or
+/// app changed is named by id in `changed`, never by content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EwmhSnapshotDiff {
+    /// Ids only in the later snapshot, in its stacking order.
+    pub added: Vec<u64>,
+    /// Ids only in the earlier snapshot, in its order.
+    pub removed: Vec<u64>,
+    /// Ids in both whose recorded fields differ, later order.
+    pub changed: Vec<u64>,
+    pub unchanged: usize,
+    pub active_changed: bool,
+    pub current_desktop_changed: bool,
+    pub desktop_count_changed: bool,
+}
+
+impl EwmhSnapshotDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.changed.is_empty()
+            && !self.active_changed
+            && !self.current_desktop_changed
+            && !self.desktop_count_changed
+    }
+}
+
+/// Diff two snapshots, or `None` when either fails
+/// [`snapshot_digest`] validation. Both sides are validated
+/// (caps first) before the id maps are built, so a forged
+/// over-cap or duplicate-id snapshot is refused by length /
+/// one linear pass instead of materialising an unbounded
+/// diff. Map lookups keep the comparison linear.
+pub fn diff_snapshots(before: &EwmhSnapshot, after: &EwmhSnapshot) -> Option<EwmhSnapshotDiff> {
+    snapshot_digest(before)?;
+    snapshot_digest(after)?;
+    let before_by_id: std::collections::HashMap<u64, &EwmhWindow> =
+        before.windows.iter().map(|win| (win.id, win)).collect();
+    let after_ids: std::collections::HashSet<u64> =
+        after.windows.iter().map(|win| win.id).collect();
+    let mut diff = EwmhSnapshotDiff {
+        active_changed: before.active_window != after.active_window,
+        current_desktop_changed: before.current_desktop != after.current_desktop,
+        desktop_count_changed: before.desktop_count != after.desktop_count,
+        ..EwmhSnapshotDiff::default()
+    };
+    for win in &after.windows {
+        match before_by_id.get(&win.id) {
+            None => diff.added.push(win.id),
+            Some(old) if *old != win => diff.changed.push(win.id),
+            Some(_) => diff.unchanged += 1,
+        }
+    }
+    for win in &before.windows {
+        if !after_ids.contains(&win.id) {
+            diff.removed.push(win.id);
+        }
+    }
+    Some(diff)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2581,5 +2852,159 @@ mod wm9_tests {
         assert!(!wm.mru.contains(&dup_id), "dup in mru {:?}", wm.mru);
         assert!(!wm.z_order.contains(&dup_id));
         assert_ne!(wm.focused, Some(dup_id));
+    }
+
+    fn digest_win(id: u64, desktop: Option<usize>) -> EwmhWindow {
+        EwmhWindow {
+            id,
+            title: "Title".into(),
+            app: "App".into(),
+            desktop,
+            sticky: false,
+            pid: Some(7),
+            rect: Some(Geo::new(0, 0, 800, 600)),
+            minimized: false,
+            maximized: false,
+            fullscreen: false,
+            always_on_top: false,
+            urgent: false,
+            state_atoms: Vec::new(),
+            wm_state: Some(1),
+        }
+    }
+
+    fn digest_snap(windows: Vec<EwmhWindow>) -> EwmhSnapshot {
+        EwmhSnapshot {
+            display: ":0".into(),
+            supported: true,
+            wm_name: None,
+            active_window: windows.first().map(|win| win.id),
+            current_desktop: Some(0),
+            desktop_count: Some(2),
+            desktop_names: vec!["one".into(), "two".into()],
+            workareas: vec![Geo::new(0, 0, 1920, 1040); 2],
+            windows,
+        }
+    }
+
+    #[test]
+    fn digest_counts_desktops_sticky_unknown_and_flags() {
+        let mut sticky = digest_win(0x300, None);
+        sticky.sticky = true;
+        sticky.urgent = true;
+        let mut minimized = digest_win(0x400, Some(1));
+        minimized.minimized = true;
+        minimized.pid = None;
+        minimized.rect = None;
+        let snap = digest_snap(vec![
+            digest_win(0x100, Some(0)),
+            digest_win(0x200, None),
+            sticky,
+            minimized,
+        ]);
+        let digest = snapshot_digest(&snap).unwrap();
+        assert_eq!(digest.windows, 4);
+        assert_eq!(digest.per_desktop, vec![1, 1]);
+        assert_eq!(digest.sticky, 1);
+        assert_eq!(digest.unknown_desktop, 1);
+        assert_eq!(digest.urgent, 1);
+        assert_eq!(digest.minimized, 1);
+        assert_eq!(digest.with_geometry, 3);
+        assert_eq!(digest.with_pid, 3);
+        assert_eq!(digest.active_window, Some(0x100));
+    }
+
+    #[test]
+    fn digest_hash_ignores_text_content_but_tracks_shape() {
+        let mut renamed = digest_snap(vec![digest_win(0x100, Some(0))]);
+        let base = snapshot_digest(&renamed).unwrap();
+        renamed.windows[0].title = "Other".into();
+        renamed.windows[0].app = "New".into();
+        renamed.desktop_names[0] = "uno".into();
+        // Same lengths, different content: identical digest.
+        assert_eq!(snapshot_digest(&renamed).unwrap().hash, base.hash);
+        renamed.windows[0].title = "Longer title".into();
+        assert_ne!(snapshot_digest(&renamed).unwrap().hash, base.hash);
+        renamed.windows[0].title = "Title".into();
+        renamed.windows[0].urgent = true;
+        assert_ne!(snapshot_digest(&renamed).unwrap().hash, base.hash);
+    }
+
+    #[test]
+    fn digest_refuses_unsupported_duplicate_and_stale_active() {
+        let mut snap = digest_snap(vec![digest_win(0x100, Some(0))]);
+        snap.supported = false;
+        assert!(snapshot_digest(&snap).is_none());
+        let dup = digest_snap(vec![digest_win(0x100, Some(0)), digest_win(0x100, Some(1))]);
+        assert!(snapshot_digest(&dup).is_none());
+        let mut stale = digest_snap(vec![digest_win(0x100, Some(0))]);
+        stale.active_window = Some(0x999);
+        assert!(snapshot_digest(&stale).is_none());
+        let zero = digest_snap(vec![digest_win(0, Some(0))]);
+        assert!(snapshot_digest(&zero).is_none());
+    }
+
+    #[test]
+    fn digest_refuses_forged_counts_and_geometry() {
+        for mutate in [
+            |snap: &mut EwmhSnapshot| snap.desktop_count = Some(0),
+            |snap: &mut EwmhSnapshot| snap.desktop_count = Some(65),
+            |snap: &mut EwmhSnapshot| snap.current_desktop = Some(2),
+            |snap: &mut EwmhSnapshot| snap.windows[0].desktop = Some(2),
+            |snap: &mut EwmhSnapshot| snap.windows[0].sticky = true,
+            |snap: &mut EwmhSnapshot| snap.windows[0].rect = Some(Geo::new(0, 0, 0, 600)),
+            |snap: &mut EwmhSnapshot| snap.windows[0].wm_state = Some(2),
+            |snap: &mut EwmhSnapshot| {
+                snap.windows[0].state_atoms = vec!["x".into(); MAX_STATE_ATOMS + 1]
+            },
+        ] {
+            let mut snap = digest_snap(vec![digest_win(0x100, Some(0))]);
+            mutate(&mut snap);
+            assert!(snapshot_digest(&snap).is_none());
+        }
+        let over_cap = digest_snap(
+            (0..=MAX_EWMH_WINDOWS as u64)
+                .map(|i| digest_win(i + 1, Some(0)))
+                .collect(),
+        );
+        assert!(snapshot_digest(&over_cap).is_none());
+    }
+
+    #[test]
+    fn diff_reports_added_removed_changed_by_id_only() {
+        let before = digest_snap(vec![
+            digest_win(0x100, Some(0)),
+            digest_win(0x200, Some(1)),
+            digest_win(0x300, Some(1)),
+        ]);
+        let mut changed = digest_win(0x200, Some(1));
+        changed.title = "Renamed document".into();
+        let mut after = digest_snap(vec![
+            digest_win(0x100, Some(0)),
+            changed,
+            digest_win(0x400, Some(0)),
+        ]);
+        after.current_desktop = Some(1);
+        let diff = diff_snapshots(&before, &after).unwrap();
+        assert_eq!(diff.added, vec![0x400]);
+        assert_eq!(diff.removed, vec![0x300]);
+        assert_eq!(diff.changed, vec![0x200]);
+        assert_eq!(diff.unchanged, 1);
+        assert!(!diff.active_changed);
+        assert!(diff.current_desktop_changed);
+        assert!(!diff.is_empty());
+        assert!(!format!("{diff:?}").contains("Renamed"));
+    }
+
+    #[test]
+    fn diff_of_identical_snapshots_is_empty_and_invalid_refuses() {
+        let snap = digest_snap(vec![digest_win(0x100, Some(0))]);
+        let diff = diff_snapshots(&snap, &snap.clone()).unwrap();
+        assert!(diff.is_empty());
+        assert_eq!(diff.unchanged, 1);
+        let mut broken = snap.clone();
+        broken.supported = false;
+        assert!(diff_snapshots(&snap, &broken).is_none());
+        assert!(diff_snapshots(&broken, &snap).is_none());
     }
 }

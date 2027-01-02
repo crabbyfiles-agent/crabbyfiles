@@ -1623,3 +1623,377 @@ mod path_echo_pin_tests {
         assert!(row.contains("\"/tmp\""), "{row}");
     }
 }
+
+/// Additive status digest, diff, history, and announcement
+/// planners.
+pub mod status_digest_planners {
+    use super::{SessionServicesState, SessionServicesStatus, StatusFreshness};
+
+    /// Most history entries scanned (the newest ones).
+    pub const MAX_HISTORY_ENTRIES: usize = 256;
+    /// Cap on the reported error rate, in per-mille of
+    /// judged actions.
+    pub const MAX_ERROR_PER_MILLE: u64 = 1_000_000;
+
+    /// Overall run health as a digest reads it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum StatusHealth {
+        /// Live (or finished cleanly) with no error counts.
+        Healthy,
+        /// Running, but some error counter is non-zero.
+        Degraded,
+        /// Writer gone, clock-skewed, or stale: the
+        /// snapshot cannot be trusted as current.
+        Untrusted,
+        /// Legacy snapshot: only its timestamp speaks.
+        Legacy,
+    }
+
+    impl StatusHealth {
+        pub fn as_str(&self) -> &'static str {
+            match self {
+                StatusHealth::Healthy => "healthy",
+                StatusHealth::Degraded => "degraded",
+                StatusHealth::Untrusted => "untrusted",
+                StatusHealth::Legacy => "legacy",
+            }
+        }
+    }
+
+    /// Counts-only digest of one snapshot. `total_errors`
+    /// saturates across the failure/error counters.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct StatusDigest {
+        pub health: StatusHealth,
+        pub state: SessionServicesState,
+        pub freshness: StatusFreshness,
+        pub ticks: u64,
+        pub total_errors: u64,
+        pub error_per_mille: u64,
+        pub runtime_secs: u64,
+        pub has_next_wake: bool,
+        pub stamped: bool,
+    }
+
+    impl StatusDigest {
+        /// One token/count line; no snapshot text exists to
+        /// echo, and the writer pid value is never printed.
+        pub fn summary_line(&self) -> String {
+            format!(
+                "session-services-digest health={} state={} freshness={} ticks={} \
+                 errors={} error-per-mille={} runtime-secs={} next-wake={} stamped={}",
+                self.health.as_str(),
+                self.state.as_str(),
+                self.freshness.as_str(),
+                self.ticks,
+                self.total_errors,
+                self.error_per_mille,
+                self.runtime_secs,
+                u8::from(self.has_next_wake),
+                u8::from(self.stamped),
+            )
+        }
+    }
+
+    fn total_errors(status: &SessionServicesStatus) -> u64 {
+        status
+            .failures
+            .saturating_add(status.family_gate_errors)
+            .saturating_add(status.audit_errors)
+            .saturating_add(status.status_errors)
+    }
+
+    /// Digest one snapshot against its judged freshness.
+    pub fn digest_status(
+        status: &SessionServicesStatus,
+        freshness: StatusFreshness,
+    ) -> StatusDigest {
+        let errors = total_errors(status);
+        let judged = status
+            .executed
+            .saturating_add(status.refusals)
+            .saturating_add(status.failures);
+        // u128 headroom keeps the scaling exact for any
+        // u64 counters; the cap bounds the reported figure.
+        let error_per_mille = if judged == 0 {
+            0
+        } else {
+            ((u128::from(status.failures) * 1_000) / u128::from(judged))
+                .min(u128::from(MAX_ERROR_PER_MILLE)) as u64
+        };
+        let health = match freshness {
+            StatusFreshness::Legacy => StatusHealth::Legacy,
+            StatusFreshness::WriterGone
+            | StatusFreshness::ClockSkew { .. }
+            | StatusFreshness::StaleAge { .. } => StatusHealth::Untrusted,
+            StatusFreshness::Live | StatusFreshness::Finished => {
+                if errors > 0 {
+                    StatusHealth::Degraded
+                } else {
+                    StatusHealth::Healthy
+                }
+            }
+        };
+        StatusDigest {
+            health,
+            state: status.state,
+            freshness,
+            ticks: status.ticks,
+            total_errors: errors,
+            error_per_mille,
+            runtime_secs: status
+                .updated_epoch_secs
+                .saturating_sub(status.started_epoch_secs)
+                .max(0) as u64,
+            has_next_wake: status.next_wake_delay_secs.is_some(),
+            stamped: status.is_stamped(),
+        }
+    }
+
+    /// Counter/state diff of two snapshots. Deltas
+    /// saturate; regressions count backwards counters.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct StatusDiff {
+        pub ticks_delta: u64,
+        pub executed_delta: u64,
+        pub failures_delta: u64,
+        pub errors_delta: u64,
+        pub counter_regressions: usize,
+        pub state_changed: bool,
+        pub writer_changed: bool,
+        pub updated_regressed: bool,
+        pub flags_changed: usize,
+    }
+
+    impl StatusDiff {
+        /// Whether anything a reader would notice changed.
+        pub fn is_quiet(&self) -> bool {
+            self.ticks_delta == 0
+                && self.failures_delta == 0
+                && self.errors_delta == 0
+                && self.counter_regressions == 0
+                && !self.state_changed
+                && !self.writer_changed
+        }
+    }
+
+    /// Diff two snapshots, saturating throughout.
+    pub fn diff_statuses(
+        before: &SessionServicesStatus,
+        after: &SessionServicesStatus,
+    ) -> StatusDiff {
+        let counters = [
+            (before.ticks, after.ticks),
+            (before.executed, after.executed),
+            (before.refusals, after.refusals),
+            (before.failures, after.failures),
+            (before.family_blocks, after.family_blocks),
+            (before.family_gate_publishes, after.family_gate_publishes),
+            (before.family_gate_errors, after.family_gate_errors),
+            (before.audit_errors, after.audit_errors),
+            (before.status_errors, after.status_errors),
+        ];
+        StatusDiff {
+            ticks_delta: after.ticks.saturating_sub(before.ticks),
+            executed_delta: after.executed.saturating_sub(before.executed),
+            failures_delta: after.failures.saturating_sub(before.failures),
+            errors_delta: total_errors(after).saturating_sub(total_errors(before)),
+            counter_regressions: counters.iter().filter(|(b, a)| a < b).count(),
+            state_changed: before.state != after.state,
+            writer_changed: before.writer_pid != after.writer_pid,
+            updated_regressed: after.updated_epoch_secs < before.updated_epoch_secs,
+            flags_changed: usize::from(before.dry_run != after.dry_run)
+                + usize::from(before.family_child_configured != after.family_child_configured),
+        }
+    }
+
+    /// Digest of a snapshot history (oldest first). Only
+    /// the newest [`MAX_HISTORY_ENTRIES`] entries scan.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct StatusHistoryDigest {
+        pub scanned: usize,
+        pub starting: usize,
+        pub running: usize,
+        pub finished: usize,
+        pub stamped: usize,
+        pub state_transitions: usize,
+        pub max_ticks: u64,
+        pub total_failures: u64,
+        pub truncated: bool,
+    }
+
+    /// Digest a snapshot history in one bounded pass.
+    pub fn digest_status_history(history: &[SessionServicesStatus]) -> StatusHistoryDigest {
+        let start = history.len().saturating_sub(MAX_HISTORY_ENTRIES);
+        let window = &history[start..];
+        let mut digest = StatusHistoryDigest {
+            scanned: window.len(),
+            truncated: start > 0,
+            ..StatusHistoryDigest::default()
+        };
+        let mut previous: Option<SessionServicesState> = None;
+        for status in window {
+            match status.state {
+                SessionServicesState::Starting => digest.starting += 1,
+                SessionServicesState::Running => digest.running += 1,
+                SessionServicesState::Finished => digest.finished += 1,
+            }
+            if status.is_stamped() {
+                digest.stamped += 1;
+            }
+            if previous.is_some_and(|prev| prev != status.state) {
+                digest.state_transitions += 1;
+            }
+            previous = Some(status.state);
+            digest.max_ticks = digest.max_ticks.max(status.ticks);
+            digest.total_failures = digest.total_failures.saturating_add(status.failures);
+        }
+        digest
+    }
+
+    /// One announcement line when the lifecycle state or
+    /// judged freshness changed, or new failures appeared.
+    pub fn plan_status_announcement(
+        before: &SessionServicesStatus,
+        before_freshness: StatusFreshness,
+        after: &SessionServicesStatus,
+        after_freshness: StatusFreshness,
+    ) -> Option<String> {
+        let diff = diff_statuses(before, after);
+        if !diff.state_changed
+            && before_freshness.as_str() == after_freshness.as_str()
+            && diff.failures_delta == 0
+        {
+            return None;
+        }
+        Some(format!(
+            "session services {} -> {} freshness={} new-failures={}",
+            before.state.as_str(),
+            after.state.as_str(),
+            after_freshness.as_str(),
+            diff.failures_delta
+        ))
+    }
+}
+
+#[cfg(test)]
+mod status_digest_planner_tests {
+    use super::status_digest_planners::*;
+    use super::*;
+
+    fn snapshot(state: SessionServicesState) -> SessionServicesStatus {
+        SessionServicesStatus {
+            state,
+            started_epoch_secs: 1_000,
+            updated_epoch_secs: 1_600,
+            ticks: 10,
+            executed: 90,
+            refusals: 5,
+            failures: 5,
+            family_blocks: 0,
+            family_gate_publishes: 3,
+            family_gate_errors: 1,
+            audit_errors: 0,
+            status_errors: 2,
+            next_wake_delay_secs: Some(30),
+            dry_run: false,
+            family_child_configured: true,
+            writer_pid: Some(42),
+        }
+    }
+
+    #[test]
+    fn shell_scope_status_digest_health_and_rate() {
+        let status = snapshot(SessionServicesState::Running);
+        let digest = digest_status(&status, StatusFreshness::Live);
+        assert_eq!(digest.health, StatusHealth::Degraded);
+        assert_eq!(digest.total_errors, 8);
+        assert_eq!(digest.error_per_mille, 50);
+        assert_eq!(digest.runtime_secs, 600);
+        assert!(digest.stamped && digest.has_next_wake);
+        let line = digest.summary_line();
+        assert!(line.len() < 220 && !line.contains("42"), "{line}");
+        let gone = digest_status(&status, StatusFreshness::WriterGone);
+        assert_eq!(gone.health, StatusHealth::Untrusted);
+        let mut clean = snapshot(SessionServicesState::Finished);
+        clean.failures = 0;
+        clean.family_gate_errors = 0;
+        clean.status_errors = 0;
+        clean.next_wake_delay_secs = None;
+        assert_eq!(
+            digest_status(&clean, StatusFreshness::Finished).health,
+            StatusHealth::Healthy
+        );
+    }
+
+    #[test]
+    fn shell_scope_status_diff_and_announcement() {
+        let before = snapshot(SessionServicesState::Running);
+        let mut after = before.clone();
+        after.ticks = 12;
+        after.failures = 7;
+        after.state = SessionServicesState::Finished;
+        after.next_wake_delay_secs = None;
+        let diff = diff_statuses(&before, &after);
+        assert_eq!(diff.ticks_delta, 2);
+        assert_eq!(diff.failures_delta, 2);
+        assert!(diff.state_changed && !diff.is_quiet());
+        assert_eq!(diff.counter_regressions, 0);
+        let line = plan_status_announcement(
+            &before,
+            StatusFreshness::Live,
+            &after,
+            StatusFreshness::Finished,
+        )
+        .unwrap();
+        assert!(line.contains("running -> finished"), "{line}");
+        assert!(!line.contains("42"), "{line}");
+        // Routine tick progress stays quiet.
+        let mut ticked = before.clone();
+        ticked.ticks = 11;
+        assert_eq!(
+            plan_status_announcement(
+                &before,
+                StatusFreshness::Live,
+                &ticked,
+                StatusFreshness::Live
+            ),
+            None
+        );
+        // A backwards counter reads as a regression.
+        let mut forged = before.clone();
+        forged.executed = 1;
+        assert_eq!(diff_statuses(&before, &forged).counter_regressions, 1);
+    }
+
+    #[test]
+    fn shell_scope_status_flood_and_extreme_counters_saturate() {
+        let mut extreme = snapshot(SessionServicesState::Running);
+        extreme.ticks = u64::MAX;
+        extreme.executed = u64::MAX;
+        extreme.failures = u64::MAX;
+        extreme.family_gate_errors = u64::MAX;
+        extreme.audit_errors = u64::MAX;
+        extreme.status_errors = u64::MAX;
+        extreme.started_epoch_secs = i64::MIN;
+        extreme.updated_epoch_secs = i64::MAX;
+        let digest = digest_status(&extreme, StatusFreshness::Live);
+        assert_eq!(digest.total_errors, u64::MAX);
+        assert!(digest.error_per_mille <= MAX_ERROR_PER_MILLE);
+        assert_eq!(digest.runtime_secs, i64::MAX as u64);
+        let mut history: Vec<SessionServicesStatus> = (0..100_000)
+            .map(|_| snapshot(SessionServicesState::Running))
+            .collect();
+        history.push(snapshot(SessionServicesState::Finished));
+        let history_digest = digest_status_history(&history);
+        assert_eq!(history_digest.scanned, MAX_HISTORY_ENTRIES);
+        assert!(history_digest.truncated);
+        assert_eq!(history_digest.finished, 1);
+        assert_eq!(history_digest.running, MAX_HISTORY_ENTRIES - 1);
+        assert_eq!(history_digest.state_transitions, 1);
+        assert_eq!(
+            history_digest.total_failures,
+            5 * MAX_HISTORY_ENTRIES as u64
+        );
+    }
+}
