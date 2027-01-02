@@ -72,11 +72,19 @@ Guards the counts that silently stale between releases:
   segment exactly (whole segment, prefix included);
   elsewhere any segment carrying release/version/build/
   unsigned/arch/develop wording or a version-like token
-  (v0.1.3, bare 0.1.3, v0-1-3) must be pinned; and
-  code/comment/hidden/retracted/image-alt/link-title
-  contexts never satisfy the claim. Anything else fails
-  closed. Honest limits (spelled-out versions, framing
-  prose in an earlier section, CSS-class hiding) are
+  (v0.1.3, bare 0.1.3, v0-1-3) must be pinned. Visible
+  but non-asserting contexts (footnote definitions,
+  blockquotes, fenced/indented/inline code, pre/code
+  elements, image alt text) never satisfy the claim
+  but are judged for contradictions on the same
+  positional/trigger rules; truly invisible contexts
+  (comments, hidden/invisible-by-style elements judged
+  by rendering category, closed dialog/details,
+  noscript, retracted text, link titles) neither
+  satisfy nor contradict. Anything else fails closed.
+  Honest limits (spelled-out versions, framing prose
+  in an earlier section, CSS-class hiding, inline
+  hiding outside the judged rendering categories) are
   named at _PINNED_SEGMENT_TEXTS.
 - ARCHITECTURE action counts in every form ("(N actions",
   "Registry N actions", typed actions), standalone-app count
@@ -319,13 +327,36 @@ _CONFUSABLES = str.maketrans({
 #   numeric triple (v0-1-3) -- so the noun in
 #   "Latest download is 0.1.3." does not matter.
 # - A claim parked where a reader does not see it as the
-#   doc's assertion never satisfies the guard: fenced/
-#   indented code, blockquotes, HTML comments (closed or
-#   unclosed to EOF), pre/code/script/style/template/
-#   textarea, hidden or invisible-by-style elements
-#   (nested included), image alt text (inline, reference,
-#   collapsed, or shortcut), link destinations/titles,
-#   and retracted text (~~strikethrough~~, <del>, <s>).
+#   doc's assertion never satisfies the guard. Two tiers:
+#   visible-but-non-asserting contexts (footnote
+#   definitions, blockquotes, fenced/indented/inline
+#   code, pre/code/textarea elements, image alt text in
+#   inline/reference/collapsed/shortcut form) cannot
+#   satisfy the claim but ARE judged for contradictions
+#   on the same positional/trigger rules above, so a
+#   visible "It was yanked." in a footnote, quote, code
+#   block, or alt text after the claim fails unless
+#   pinned deliberately; truly invisible contexts
+#   (HTML comments closed or unclosed to EOF,
+#   script/style/template/noscript/head/title, hidden,
+#   aria-hidden, or invisible-by-style elements nested
+#   included, a closed <dialog>, a closed <details>
+#   except its first <summary> child, link
+#   destinations/titles, and retracted text
+#   ~~strikethrough~~/<del>/<s>) neither satisfy nor
+#   contradict. Invisible-by-style is judged by
+#   rendering category over the effective inline
+#   declarations, not by spelling list: removal
+#   (display/visibility), transparency (opacity and
+#   alpha channels parsed generically in any color
+#   function or hex length, filter opacity), zero size
+#   (font-size/zoom, zero box with clipped overflow,
+#   clip/clip-path zero area), degenerate transform
+#   (zero scale factor, singular matrix, edge-on
+#   rotateX/rotateY), far off-screen displacement
+#   (positioned offsets, text-indent, margins,
+#   translate), and text color identical to the
+#   background declared in the same style.
 #
 # Anything else fails closed and a human updates the pin
 # deliberately in the same change that rewords the doc;
@@ -340,9 +371,17 @@ _CONFUSABLES = str.maketrans({
 # separated from the claim by a heading, is judged only
 # when triggered (the heading itself is always pinned);
 # hiding via a CSS class is not judged (no stylesheet is
-# read), only inline style/hidden/aria-hidden; and
-# single-tilde strikethrough is not GFM and is read as
-# literal text. The canonical segment is the published
+# read), only inline style/hidden/aria-hidden; inline
+# hiding outside the judged rendering categories is
+# likewise not judged -- var()/env() values, calc()
+# arithmetic beyond a single term, masks, stacking
+# behind an opaque background, color matching a page
+# background not declared in the same style, offsets
+# that are off-screen only on a small viewport, and
+# transforms other than zero-scale/singular/edge-on/
+# far-translate; and single-tilde strikethrough is not
+# GFM and is read as literal text. The canonical
+# segment is the published
 # record: latest published release is the v0.2.0 unsigned
 # pre-release published 2026-12-19 (macOS arm64 + x86_64).
 _CANONICAL_SEGMENT = tuple(
@@ -487,6 +526,38 @@ _PINNED_SEGMENT_TEXTS = (
 _PINNED_SEGMENTS = frozenset(
     [_CANONICAL_SEGMENT]
     + [tuple(text.split()) for text in _PINNED_SEGMENT_TEXTS])
+# Visible-but-non-asserting segments pinned deliberately:
+# the inline-code spans in ARCHITECTURE that sit in/after
+# the claim's section or carry a trigger elsewhere (the
+# `--version` proxy in the budgets table). Kept in a
+# separate set so pinning a code span never licenses the
+# same words as the doc's own assertion; a non-asserting
+# segment may match either set, an asserting segment
+# only _PINNED_SEGMENTS.
+_PINNED_NONASSERTING_TEXTS = (
+    "version",
+    "screenshots",
+    "search explain query",
+    "files folder customization",
+    "crates crabby agent src apps rs",
+    "packaging check release facts py",
+    "docs tracker md",
+    "crabby shell dll",
+    "pwsh",
+    "app",
+    "packaging macos make app sh",
+    "screenshots apps",
+    "docs agent api matrix md",
+    "docs distro md",
+    "crabby compat",
+    "research kernel",
+    "docs plan md",
+    "docs spec blueprint md",
+    "docs spec features md",
+)
+_PINNED_NONASSERTING_SEGMENTS = frozenset(
+    tuple(text.split())
+    for text in _PINNED_NONASSERTING_TEXTS)
 _SEGMENT_TRIGGERS = frozenset((
     "release", "releases", "version", "versions",
     "build", "builds", "unsigned", "arm64", "x86",
@@ -529,9 +600,29 @@ def _segment_triggered(segment):
     return False
 
 
-_SUPPRESSED_TAGS = frozenset((
-    "pre", "code", "script", "style", "template",
-    "textarea", "del", "s"))
+# Element tiers for the latest-release guard. Invisible
+# tags are never rendered as the doc's text (non-rendered
+# elements, plus retracted del/s); non-asserting tags
+# render visibly but as quoted/literal content, so they
+# are judged for contradictions without satisfying the
+# claim. Closed dialog/details and noscript are judged
+# by element state in _tag_effect, not by tag name alone.
+_INVISIBLE_TAGS = frozenset((
+    "script", "style", "template", "noscript", "head",
+    "title", "del", "s"))
+# Literal-content elements: content is scanned verbatim
+# to the matching close tag, never as markdown/HTML.
+_LITERAL_TAGS = frozenset(("pre", "code", "textarea"))
+# Block-level elements separate segments as rendered, so
+# summary/dialog/details text does not merge into the
+# prose segment around it.
+_BLOCK_TAGS = frozenset((
+    "address", "article", "aside", "blockquote", "details",
+    "dialog", "div", "dl", "fieldset", "figcaption",
+    "figure", "footer", "form", "h1", "h2", "h3", "h4",
+    "h5", "h6", "header", "hr", "li", "main", "nav", "ol",
+    "p", "section", "summary", "table", "td", "th", "tr",
+    "ul"))
 _VOID_TAGS = frozenset((
     "area", "base", "br", "col", "embed", "hr", "img",
     "input", "link", "meta", "param", "source", "track",
@@ -545,52 +636,489 @@ _MAX_UNCLOSED_CONSTRUCTS = 32
 _MAX_BRACKET_SPAN = 2000
 _MAX_INLINE_SPAN = 8192
 _SPECIAL_CONSTRUCT = re.compile(
-    r"<!--|~~|!\[|\[|`+|</?[a-zA-Z]")
+    r"<!--|~~|!\[|\[|`+|</?[a-zA-Z]|[\x01-\x04]")
+
+_CSS_NUMBER = re.compile(
+    r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_CSS_LENGTH = re.compile(
+    r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
+    r"([a-z%]*)$")
+# Approximate px per unit, for far-off-screen judgement
+# only; the threshold is orders of magnitude past any
+# viewport, so unit precision does not matter.
+_CSS_UNIT_PX = {
+    "px": 1.0, "em": 16.0, "rem": 16.0, "pt": 4.0 / 3,
+    "pc": 16.0, "in": 96.0, "cm": 37.8, "mm": 3.78,
+    "q": 0.945, "ch": 8.0, "ex": 8.0, "vh": 10.0,
+    "vw": 10.0, "vmin": 10.0, "vmax": 10.0, "svh": 10.0,
+    "svw": 10.0, "lvh": 10.0, "lvw": 10.0, "dvh": 10.0,
+    "dvw": 10.0,
+}
 
 
-def _style_invisible(style):
-    """Judge an inline style generically, declaration by
-    declaration, instead of enumerating spellings: any
-    property/value pair that makes text not render."""
-    for declaration in style.split(";"):
+def _css_unwrap_calc(value):
+    """calc(<single term>) unwraps to its term; calc()
+    arithmetic beyond that is a named honest limit."""
+    while value.startswith("calc(") \
+            and value.endswith(")"):
+        inner = value[5:-1].strip()
+        if any(ch in inner for ch in "+*/") \
+                or re.search(r"\s-\s", inner):
+            break
+        value = inner
+    return value
+
+
+def _css_number(value):
+    """A CSS number or percentage as a float (percentages
+    as fractions), or None."""
+    value = _css_unwrap_calc(value.strip())
+    percent = value.endswith("%")
+    if percent:
+        value = value[:-1]
+    if not _CSS_NUMBER.fullmatch(value):
+        return None
+    number = float(value)
+    return number / 100 if percent else number
+
+
+def _css_length(value):
+    """(magnitude, unit) for a CSS length/percentage, or
+    None. Unitless is only a length when zero, but the
+    magnitude is returned either way for callers that
+    judge zero."""
+    value = _css_unwrap_calc(value.strip())
+    match = _CSS_LENGTH.fullmatch(value)
+    if not match:
+        return None
+    return float(match.group(1)), match.group(2)
+
+
+def _is_zero_length(value):
+    value = _css_unwrap_calc(value.strip())
+    function = re.fullmatch(r"(?:min|max|clamp)\((.*)\)",
+                            value, re.S)
+    if function:
+        return all(_is_zero_length(arg)
+                   for arg in _split_top_level(
+                       function.group(1)))
+    length = _css_length(value)
+    return length is not None and length[0] == 0
+
+
+def _is_far_offscreen(value):
+    """A displacement that moves text far past any
+    viewport edge: at most -999px equivalent, or at
+    most -100% of the containing block."""
+    length = _css_length(value)
+    if length is None:
+        return False
+    magnitude, unit = length
+    if unit == "%":
+        return magnitude <= -100
+    factor = _CSS_UNIT_PX.get(unit)
+    return factor is not None \
+        and magnitude * factor <= -999
+
+
+def _split_top_level(value, separator=","):
+    """Split on a separator outside parentheses."""
+    parts, depth, start = [], 0, 0
+    for index, ch in enumerate(value):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == separator and depth == 0:
+            parts.append(value[start:index])
+            start = index + 1
+    parts.append(value[start:])
+    return [part.strip() for part in parts]
+
+
+def _css_functions(value):
+    """(name, argument-string) for each function in a
+    value, innermost spelling as written."""
+    return [(match.group(1), match.group(2))
+            for match in re.finditer(
+                r"([a-z][a-z0-9-]*)\(([^()]*)\)", value)]
+
+
+def _color_alpha_is_zero(value):
+    """Judge a color's alpha channel generically, in
+    whatever spelling carries it: the transparent
+    keyword, 4/8-digit hex, or any color function whose
+    alpha component (slash form, or the fourth comma
+    component) is zero. No color function is enumerated;
+    the alpha position is the category."""
+    value = value.strip()
+    if value == "transparent":
+        return True
+    if re.fullmatch(r"#[0-9a-f]{4}", value):
+        return value.endswith("0")
+    if re.fullmatch(r"#[0-9a-f]{8}", value):
+        return value.endswith("00")
+    function = re.fullmatch(r"[a-z][a-z0-9-]*\((.*)\)",
+                            value, re.S)
+    if not function:
+        return False
+    args = function.group(1)
+    if "/" in args:
+        alpha = args.rpartition("/")[2].strip()
+    else:
+        parts = _split_top_level(args)
+        if len(parts) != 4:
+            return False
+        alpha = parts[3]
+    number = _css_number(alpha)
+    return number is not None and number == 0
+
+
+def _angle_is_edge_on(value):
+    """An angle whose cosine is zero (90deg, 270deg,
+    0.25turn, ...): a rotateX/rotateY there presents
+    the element edge-on, with zero projected area."""
+    length = _css_length(value)
+    if length is None:
+        return False
+    magnitude, unit = length
+    degrees = {"deg": magnitude, "grad": magnitude * 0.9,
+               "turn": magnitude * 360,
+               "rad": magnitude * 180 / 3.141592653589793,
+               "": magnitude}.get(unit)
+    if degrees is None:
+        return False
+    return abs(degrees % 180 - 90) < 1e-9
+
+
+def _clip_path_is_empty(value):
+    """A clip-path with zero visible area, judged by
+    shape geometry: inset() whose opposite sides meet,
+    a zero-radius circle/ellipse, a rect/xywh with no
+    width or height, or a polygon collapsed to a point.
+    Percentages are judged against the element box;
+    lengths only when a single inset is far past any
+    plausible element size."""
+    for name, args in _css_functions(value):
+        tokens = [token for token in
+                  re.split(r"[\s,]+", args.strip())
+                  if token]
+        if name == "inset" and tokens:
+            sides = tokens[:4]
+            # Drop a trailing "round ..." radius clause.
+            if "round" in sides:
+                sides = sides[:sides.index("round")]
+            if len(sides) == 1:
+                sides = sides * 4
+            elif len(sides) == 2:
+                sides = [sides[0], sides[1],
+                         sides[0], sides[1]]
+            elif len(sides) == 3:
+                sides = [sides[0], sides[1],
+                         sides[2], sides[1]]
+            if len(sides) != 4:
+                continue
+            parsed = [_css_length(side) for side in sides]
+            if any(part is None for part in parsed):
+                continue
+            for first, second in ((0, 2), (1, 3)):
+                a, b = parsed[first], parsed[second]
+                if a[1] == b[1] == "%" \
+                        and a[0] + b[0] >= 100:
+                    return True
+                if _is_far_offscreen("-" + sides[first]) \
+                        or _is_far_offscreen(
+                            "-" + sides[second]):
+                    return True
+        elif name in ("circle", "ellipse") and tokens:
+            if _is_zero_length(tokens[0]):
+                return True
+        elif name == "xywh" and len(tokens) >= 4:
+            if _is_zero_length(tokens[2]) \
+                    or _is_zero_length(tokens[3]):
+                return True
+        elif name == "rect" and len(tokens) >= 4:
+            parsed = [_css_length(token)
+                      for token in tokens[:4]]
+            if all(part is not None for part in parsed) \
+                    and len({part[1] for part in parsed}) == 1 \
+                    and (parsed[1][0] <= parsed[3][0]
+                         or parsed[2][0] <= parsed[0][0]):
+                return True
+        elif name == "polygon" and tokens:
+            points = [token for token in tokens
+                      if _css_length(token) is not None]
+            if len(points) >= 2 and len(points) % 2 == 0:
+                pairs = {(points[i], points[i + 1])
+                         for i in range(0, len(points), 2)}
+                if len(pairs) == 1:
+                    return True
+    return False
+
+
+def _transform_is_degenerate(value):
+    """A transform with zero projected area or a far
+    off-screen translation, judged by function geometry
+    generically: any zero scale factor on a rendered
+    axis, a singular matrix, an edge-on rotateX/rotateY,
+    or a far translate on either axis."""
+    for name, args in _css_functions(value):
+        tokens = [token for token in
+                  re.split(r"[\s,]+", args.strip())
+                  if token]
+        if name in ("scale", "scalex", "scaley") \
+                and tokens:
+            factors = [_css_number(token)
+                       for token in tokens[:2]]
+            if any(factor == 0 for factor in factors):
+                return True
+        elif name == "scale3d" and len(tokens) >= 2:
+            factors = [_css_number(token)
+                       for token in tokens[:2]]
+            if any(factor == 0 for factor in factors):
+                return True
+        elif name == "matrix" and len(tokens) == 6:
+            numbers = [_css_number(token) for token in tokens]
+            if all(number is not None for number in numbers) \
+                    and numbers[0] * numbers[3] \
+                    - numbers[1] * numbers[2] == 0:
+                return True
+        elif name in ("rotatex", "rotatey") and tokens:
+            if _angle_is_edge_on(tokens[0]):
+                return True
+        elif name in ("translate", "translatex",
+                      "translatey", "translate3d"):
+            axes = tokens[:1] if name == "translatex" \
+                else tokens[1:2] if name == "translatey" \
+                else tokens[:2]
+            if any(_is_far_offscreen(axis) for axis in axes):
+                return True
+    return False
+
+
+def _effective_declarations(style):
+    """Effective inline declarations: comments removed,
+    vendor prefixes folded to the standard property,
+    shorthands that carry a judged longhand expanded in
+    order, and the cascade within the block resolved
+    (!important beats normal, later beats earlier), so
+    `opacity:0;opacity:1` reads as visible and
+    `opacity:1!important;opacity:0` as invisible."""
+    pieces, index = [], 0
+    while True:
+        start = style.find("/*", index)
+        if start == -1:
+            pieces.append(style[index:])
+            break
+        pieces.append(style[index:start])
+        close = style.find("*/", start + 2)
+        if close == -1:
+            break
+        index = close + 2
+    style = "".join(pieces)
+    normal, important = {}, {}
+
+    def declare(prop, value, is_important):
+        target = important if is_important else normal
+        target[prop] = value
+
+    for declaration in _split_top_level(style, ";"):
         prop, sep, value = declaration.partition(":")
         if not sep:
             continue
         prop = prop.strip().lower()
+        prop = re.sub(r"^-(?:webkit|moz|ms|o)-", "", prop)
         value = value.strip().lower()
-        if value.endswith("!important"):
+        is_important = value.endswith("!important")
+        if is_important:
             value = value[:-len("!important")].strip()
-        if prop == "display" and value == "none":
+        if prop == "overflow":
+            tokens = value.split()
+            if tokens:
+                declare("overflow-x", tokens[0], is_important)
+                declare("overflow-y",
+                        tokens[1] if len(tokens) > 1
+                        else tokens[0], is_important)
+        elif prop in ("inset", "margin"):
+            tokens = value.split()
+            if 1 <= len(tokens) <= 4:
+                if len(tokens) == 1:
+                    tokens = tokens * 4
+                elif len(tokens) == 2:
+                    tokens = [tokens[0], tokens[1],
+                              tokens[0], tokens[1]]
+                elif len(tokens) == 3:
+                    tokens = [tokens[0], tokens[1],
+                              tokens[2], tokens[1]]
+                names = ("top", "right", "bottom", "left") \
+                    if prop == "inset" else (
+                        "margin-top", "margin-right",
+                        "margin-bottom", "margin-left")
+                for name, token in zip(names, tokens):
+                    declare(name, token, is_important)
+        elif prop == "background":
+            declare("background", value, is_important)
+            # The color layer of the shorthand, if any:
+            # a hex/transparent/function token.
+            for token in _split_top_level(value, " "):
+                token = token.strip()
+                if token == "transparent" \
+                        or re.fullmatch(r"#[0-9a-f]+", token) \
+                        or re.fullmatch(
+                            r"[a-z][a-z0-9-]*\(.*\)", token):
+                    declare("background-color", token,
+                            is_important)
+                    break
+        elif prop == "font":
+            # The size token of the shorthand (size or
+            # size/line-height), if present.
+            for token in value.split():
+                size = token.partition("/")[0]
+                length = _css_length(size)
+                if length is not None and (
+                        length[0] == 0 or length[1]):
+                    declare("font-size", size, is_important)
+                    break
+        else:
+            declare(prop, value, is_important)
+    effective = dict(normal)
+    effective.update(important)
+    return effective
+
+
+def _style_invisible(style):
+    """Judge an inline style by rendering category over
+    its effective declarations, not by enumerating
+    spellings: removal, transparency, zero size/clipped
+    area, degenerate transform, far off-screen
+    displacement, and text color identical to the
+    background declared in the same style. Values are
+    parsed generically (numbers, percentages, lengths,
+    alpha channels, function geometry), so a same-class
+    neighbour spelling is judged with its class."""
+    decl = _effective_declarations(style)
+    if decl.get("display") == "none":
+        return True
+    for prop in ("visibility", "content-visibility"):
+        if decl.get(prop) in ("hidden", "collapse"):
             return True
-        if prop in ("visibility", "content-visibility") \
-                and value in ("hidden", "collapse"):
+    for prop in ("opacity", "zoom"):
+        number = _css_number(decl[prop]) \
+            if prop in decl else None
+        if number is not None and number == 0:
             return True
-        if prop == "opacity":
-            try:
-                if float(value.rstrip("%")) == 0:
+    for prop in ("color", "fill", "text-fill-color"):
+        if prop in decl and _color_alpha_is_zero(decl[prop]):
+            return True
+    if "color" in decl:
+        color = re.sub(r"\s+", "", decl["color"])
+        backgrounds = []
+        if "background-color" in decl:
+            backgrounds.append(re.sub(
+                r"\s+", "", decl["background-color"]))
+        if "background" in decl:
+            # A named-color layer of the shorthand is the
+            # token equal to the text color.
+            backgrounds.extend(
+                re.sub(r"\s+", "", token)
+                for token in _split_top_level(
+                    decl["background"], " "))
+        if color != "transparent" \
+                and color in backgrounds:
+            return True
+    if "font-size" in decl \
+            and _is_zero_length(decl["font-size"]):
+        return True
+    for prop in ("filter", "backdrop-filter"):
+        for name, args in _css_functions(decl.get(prop, "")):
+            if name == "opacity":
+                number = _css_number(args.strip())
+                if number is not None and number == 0:
                     return True
-            except ValueError:
-                pass
-        if prop == "color" and (
-                value == "transparent"
-                or re.fullmatch(
-                    r"rgba\([^)]*,\s*0(?:\.0+)?\s*\)", value)
-                or (re.fullmatch(r"#[0-9a-f]{8}", value)
-                    and value.endswith("00"))):
+    # Zero box with clipped overflow on the same axis:
+    # either dimension alone lets text spill visibly, so
+    # the combination is the category.
+    for size_props, overflow_prop in (
+            (("width", "max-width", "inline-size",
+              "max-inline-size"), "overflow-x"),
+            (("height", "max-height", "block-size",
+              "max-block-size"), "overflow-y")):
+        if decl.get(overflow_prop) in ("hidden", "clip") \
+                and any(prop in decl
+                        and _is_zero_length(decl[prop])
+                        for prop in size_props):
             return True
-        if prop == "font-size" and re.fullmatch(
-                r"0(?:\.0+)?(?:px|em|rem|%|pt|pc|in|cm|mm"
-                r"|vh|vw|ch|ex)?", value):
+    if "clip-path" in decl \
+            and _clip_path_is_empty(decl["clip-path"]):
+        return True
+    if "clip" in decl:
+        for name, args in _css_functions(decl["clip"]):
+            tokens = [token for token in
+                      re.split(r"[\s,]+", args.strip())
+                      if token]
+            if name == "rect" and len(tokens) >= 4:
+                parsed = [_css_length(token)
+                          for token in tokens[:4]]
+                if all(part is not None for part in parsed) \
+                        and (parsed[1][0] <= parsed[3][0]
+                             or parsed[2][0] <= parsed[0][0]):
+                    return True
+    if "transform" in decl \
+            and _transform_is_degenerate(decl["transform"]):
+        return True
+    if "scale" in decl:
+        factors = [_css_number(token)
+                   for token in decl["scale"].split()[:2]]
+        if any(factor == 0 for factor in factors):
+            return True
+    if "rotate" in decl:
+        tokens = decl["rotate"].split()
+        if len(tokens) >= 2 and tokens[0] in ("x", "y") \
+                and _angle_is_edge_on(tokens[1]):
+            return True
+    if "translate" in decl and any(
+            _is_far_offscreen(token)
+            for token in decl["translate"].split()[:2]):
+        return True
+    # Far off-screen displacement: positioned offsets
+    # (only when positioned), margins, and text-indent.
+    if decl.get("position") in (
+            "absolute", "fixed", "relative", "sticky"):
+        for prop in ("left", "top", "right", "bottom"):
+            if prop in decl \
+                    and _is_far_offscreen(decl[prop]):
+                return True
+    for prop in ("margin-left", "margin-top",
+                 "text-indent"):
+        if prop in decl and _is_far_offscreen(decl[prop]):
             return True
     return False
 
 
-def _tag_invisible(name, attrs):
-    if name in _SUPPRESSED_TAGS:
-        return True
+def _has_attribute(attrs, name):
+    """A boolean attribute present outside quoted values,
+    so title="hidden" and class=open do not count."""
+    unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", attrs)
+    return bool(re.search(
+        rf"(?:^|\s){name}(?=\s|=|/|$)", unquoted, re.I))
+
+
+def _tag_effect(name, attrs):
+    """Rendering tier of an opening tag: "invisible"
+    (never rendered as the doc's text), "details-closed"
+    (only its first summary child renders), or "none".
+    Judged by element state and category: non-rendered
+    and retracted tags, aria-hidden/hidden, invisible-
+    by-style, a dialog without open, and details without
+    open. Literal pre/code/textarea are handled by the
+    scanner before this is consulted for content."""
+    if name in _INVISIBLE_TAGS:
+        return "invisible"
     if re.search(r"aria-hidden\s*=\s*[\"']?true\b",
                  attrs, re.I):
-        return True
+        return "invisible"
+    if _has_attribute(attrs, "hidden"):
+        return "invisible"
     style = re.search(
         r"(?<![-\w])style\s*=\s*"
         r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
@@ -598,69 +1126,224 @@ def _tag_invisible(name, attrs):
     if style and _style_invisible(next(
             group for group in style.groups()
             if group is not None)):
-        return True
-    # The hidden attribute, searched outside quoted
-    # values so title="hidden" does not suppress.
-    unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", attrs)
-    return bool(re.search(r"(?<![-\w])hidden(?![-\w])",
-                          unquoted, re.I))
+        return "invisible"
+    if name == "dialog" and not _has_attribute(attrs, "open"):
+        return "invisible"
+    if name == "details" \
+            and not _has_attribute(attrs, "open"):
+        return "details-closed"
+    return "none"
 
 
-def _strip_nonvisible_contexts(text):
-    """Remove contexts that are not the doc's visible
-    assertion before tokenizing: fenced code (backtick
-    or tilde, closed or unclosed to EOF), indented code,
-    blockquotes, link-reference definitions, HTML
-    comments (unclosed runs to EOF), suppressed elements
-    (pre/code/script/style/template/textarea, retracted
-    del/s, and hidden/invisible-by-style elements, nested
-    included; unclosed runs to EOF), inline code
-    (including an unclosed backtick to end of line),
-    strikethrough, images in every form (alt text is not
-    an assertion), and link destinations/titles (link
-    text stays). Remaining HTML tags are stripped with
-    no replacement, so devel<b>op</b>ment reads as the
-    one word a reader sees.
+def _strip_html_tags(content):
+    """Remove tag-like spans from literal element content
+    (a reader sees the text, not the inner markup), in
+    one linear pass."""
+    pieces, index, next_close = [], 0, -2
+    while index < len(content):
+        start = content.find("<", index)
+        if start == -1:
+            pieces.append(content[index:])
+            break
+        if next_close < start:
+            next_close = content.find(">", start + 1)
+            if next_close == -1:
+                pieces.append(content[index:])
+                break
+        if re.match(r"</?[a-zA-Z]", content[start:start + 3]):
+            pieces.append(content[index:start])
+            index = next_close + 1
+        else:
+            pieces.append(content[index:start + 1])
+            index = start + 1
+    return "".join(pieces)
 
+
+def _classify_contexts(text):
+    """Split ARCHITECTURE markdown into ordered chunks by
+    rendering tier: ("assert", text) for the doc's own
+    assertion, ("nonassert-inline"/"nonassert-block",
+    text) for visible-but-non-asserting prose (image alt,
+    blockquote, footnote definition), and
+    ("literal-inline"/"literal-block",
+    "literal-html-inline"/"literal-html-block", text) for
+    visible literal content (code spans/blocks, pre/code/
+    textarea elements). Truly invisible contexts (HTML
+    comments, non-rendered/retracted/hidden/invisible-
+    by-style elements, closed dialog, closed details
+    except its first summary child, link destinations/
+    titles, link-reference definitions) are dropped.
+    Non-asserting and literal chunks cannot satisfy the
+    claim but are judged for contradictions; invisible
+    chunks neither satisfy nor contradict.
+
+    Line contexts (fence, indented code, blockquote,
+    footnote definition) are wrapped in sentinel markers
+    the inline scanner consumes, so HTML element state
+    and markdown constructs keep their document order.
     Single left-to-right pass: each construct is consumed
     once, closer searches are window-bounded, and a flood
     of unclosed constructs fails closed (ValueError)
     past a small count instead of rescanning to EOF from
     every opener."""
-    out = []
+    for sentinel in "\x01\x02\x03\x04":
+        text = text.replace(sentinel, " ")
+    items = []
     fence = None
+    fence_lines = []
+    quote_lines = None
+    footnote_lines = None
+    indented_lines = None
     prev_blank = True
+
+    def flush_block():
+        nonlocal quote_lines, footnote_lines, indented_lines
+        if quote_lines is not None:
+            items.append("\x01" + "\n".join(quote_lines)
+                         + "\x02")
+            quote_lines = None
+        if footnote_lines is not None:
+            items.append("\x01" + "\n".join(footnote_lines)
+                         + "\x02")
+            footnote_lines = None
+        if indented_lines is not None:
+            items.append("\x03" + "\n".join(indented_lines)
+                         + "\x04")
+            indented_lines = None
+
     for line in text.splitlines():
         stripped = line.lstrip()
-        match = re.match(r"(`{3,}|~{3,})", stripped)
+        fence_match = re.match(r"(`{3,}|~{3,})", stripped)
         if fence is not None:
-            if match and match.group(1)[0] == fence[0] \
-                    and len(match.group(1)) >= len(fence):
-                fence = None
+            if fence_match \
+                    and fence_match.group(1)[0] == fence[0] \
+                    and len(fence_match.group(1)) >= len(fence):
+                items.append("\x03" + "\n".join(fence_lines)
+                             + "\x04")
+                fence, fence_lines = None, []
+            else:
+                fence_lines.append(line)
             prev_blank = False
             continue
-        if match:
-            fence = match.group(1)
+        if fence_match:
+            flush_block()
+            fence = fence_match.group(1)
             prev_blank = False
             continue
-        if stripped.startswith(">") \
-                or re.match(r"\[[^\]]+\]:", stripped):
+        footnote = re.match(
+            r"\s{0,3}\[\^[^\]]+\]:[ \t]?(.*)", line)
+        if footnote:
+            flush_block()
+            footnote_lines = [footnote.group(1)]
+            prev_blank = False
+            continue
+        if footnote_lines is not None and (
+                line.startswith("    ")
+                or line.startswith("\t")):
+            # Footnote continuation, indented under the
+            # definition (also after a blank line).
+            footnote_lines.append(
+                line[4:] if line.startswith("    ")
+                else line[1:])
+            prev_blank = False
+            continue
+        if stripped.startswith(">"):
+            if quote_lines is None:
+                flush_block()
+                quote_lines = []
+            quote_lines.append(re.sub(
+                r"\s{0,3}(?:>\s?)+", "", line, count=1))
+            prev_blank = False
+            continue
+        if re.match(r"\s{0,3}\[[^\]]+\]:", line):
+            # Link-reference definition: not rendered.
+            # (Footnote definitions matched above, before
+            # this pattern could swallow them.)
+            flush_block()
             prev_blank = False
             continue
         if (line.startswith("    ")
-                or line.startswith("\t")) and prev_blank:
+                or line.startswith("\t")) \
+                and (prev_blank or indented_lines is not None):
+            if indented_lines is None:
+                flush_block()
+                indented_lines = []
+            indented_lines.append(
+                line[4:] if line.startswith("    ")
+                else line[1:])
+            prev_blank = False
             continue
-        out.append(line)
-        prev_blank = not line.strip()
-    text = "\n".join(out)
+        if not line.strip():
+            if footnote_lines is not None:
+                # Tentative footnote paragraph break; a
+                # following indented line continues it, any
+                # other line flushes it above/below.
+                footnote_lines.append("")
+            else:
+                flush_block()
+                items.append("")
+            prev_blank = True
+            continue
+        flush_block()
+        items.append(line)
+        prev_blank = False
+    if fence is not None:
+        items.append("\x03" + "\n".join(fence_lines) + "\x04")
+    flush_block()
+    text = "\n".join(items)
 
-    rendered = []
-    stack = []  # suppressed element names, outermost first
+    chunks = []
+    stack = []  # [name, effect, summary_used], outermost first
+    name_counts = {}
+    invisible_count = 0
+    details_pending = 0
+    block_depth = 0
     unclosed = 0
 
-    def emit(chunk):
-        if not stack:
-            rendered.append(chunk)
+    def append_chunk(kind, chunk):
+        if not chunk:
+            return
+        if chunks and chunks[-1][0] == kind:
+            chunks[-1] = (kind, chunks[-1][1] + chunk)
+        else:
+            chunks.append((kind, chunk))
+
+    def is_invisible():
+        return invisible_count > 0 or details_pending > 0
+
+    def emit_text(chunk):
+        if is_invisible():
+            return
+        if block_depth:
+            append_chunk("nonassert-block", chunk)
+        else:
+            append_chunk("assert", chunk)
+
+    def emit_base_space():
+        # Word separator in the surrounding stream, even
+        # when the construct itself is invisible, so words
+        # either side do not merge into one token.
+        if block_depth:
+            append_chunk("nonassert-block", " ")
+        else:
+            append_chunk("assert", " ")
+
+    def emit_nonasserting(chunk, literal_kind=None):
+        """Visible-but-non-asserting inline content (code
+        span, image alt, code element): its own chunk in
+        asserting prose, merged into the block text inside
+        a blockquote/footnote."""
+        if is_invisible():
+            emit_base_space()
+            return
+        if block_depth:
+            append_chunk("nonassert-block",
+                         " " + chunk + " ")
+        else:
+            append_chunk("assert", " ")
+            append_chunk(literal_kind or "nonassert-inline",
+                         chunk)
+            append_chunk("assert", " ")
 
     def count_unclosed():
         nonlocal unclosed
@@ -676,25 +1359,49 @@ def _strip_nonvisible_contexts(text):
     while index < end_of_text:
         match = _SPECIAL_CONSTRUCT.search(text, index)
         if match is None:
-            emit(text[index:])
+            emit_text(text[index:])
             break
-        emit(text[index:match.start()])
+        emit_text(text[index:match.start()])
         index = match.start()
         token = match.group(0)
-        if token == "<!--":
+        if token == "\x01":
+            if not is_invisible() and not block_depth:
+                append_chunk("assert", "\n\n")
+            block_depth += 1
+            index += 1
+        elif token == "\x02":
+            block_depth = max(0, block_depth - 1)
+            if not is_invisible() and not block_depth:
+                append_chunk("assert", "\n\n")
+            index += 1
+        elif token == "\x03":
+            close = text.find("\x04", index + 1)
+            content = text[index + 1:
+                           end_of_text if close == -1
+                           else close]
+            index = end_of_text if close == -1 else close + 1
+            if not is_invisible():
+                append_chunk("assert", "\n\n")
+                append_chunk("literal-block", content)
+                append_chunk("assert", "\n\n")
+        elif token == "\x04":
+            index += 1
+        elif token == "<!--":
             close = text.find("-->", index + 4)
             # An unclosed comment hides everything to EOF.
             index = end_of_text if close == -1 else close + 3
-            emit(" ")
+            emit_base_space()
         elif token == "~~":
             close = text.find(
                 "~~", index + 2, index + 2 + _MAX_INLINE_SPAN)
             if close == -1:
                 count_unclosed()
-                emit(token)
+                emit_text(token)
                 index += 2
             else:
-                emit(" ")
+                # Retracted text neither satisfies nor
+                # contradicts.
+                emit_base_space()
                 index = close + 2
         elif token.startswith("`"):
             run = len(token)
@@ -704,11 +1411,14 @@ def _strip_nonvisible_contexts(text):
             if close == -1:
                 # Unclosed backtick: code to end of line.
                 newline = text.find("\n", index)
-                index = end_of_text if newline == -1 \
+                stop = end_of_text if newline == -1 \
                     else newline
+                content = text[index + run:stop]
+                index = stop
             else:
+                content = text[index + run:close]
                 index = close + run
-            emit(" ")
+            emit_nonasserting(content, "literal-inline")
         elif token in ("![", "["):
             image = token == "!["
             start = index + len(token)
@@ -716,7 +1426,7 @@ def _strip_nonvisible_contexts(text):
                 "]", start, start + _MAX_BRACKET_SPAN)
             if close == -1:
                 count_unclosed()
-                emit(token)
+                emit_text(token)
                 index = start
                 continue
             inner = text[start:close]
@@ -727,7 +1437,10 @@ def _strip_nonvisible_contexts(text):
                     after + 1 + _MAX_BRACKET_SPAN)
                 if dest_end == -1:
                     count_unclosed()
-                    emit(" " if image else inner)
+                    if image:
+                        emit_nonasserting(inner)
+                    else:
+                        emit_text(inner)
                     index = after
                     continue
                 after = dest_end + 1
@@ -737,21 +1450,30 @@ def _strip_nonvisible_contexts(text):
                     after + 1 + _MAX_BRACKET_SPAN)
                 if ref_end == -1:
                     count_unclosed()
-                    emit(" " if image else inner)
+                    if image:
+                        emit_nonasserting(inner)
+                    else:
+                        emit_text(inner)
                     index = after
                     continue
                 after = ref_end + 1
-            # Inline, reference, collapsed, and shortcut
-            # forms all land here: image alt is dropped,
-            # link text stays.
-            emit(" " if image else inner)
             index = after
+            if image:
+                # Alt text is what a reader without the
+                # image sees: judged, never asserting.
+                emit_nonasserting(inner)
+            elif inner.startswith("^"):
+                # Footnote reference marker, not text.
+                emit_base_space()
+            else:
+                # Link text stays; destination/title go.
+                emit_text(inner)
         else:  # an HTML tag, opening or closing
             close = text.find(">", index + 1)
             if close == -1:
                 # No tag can close in the remainder; it is
                 # literal text, emitted in one piece.
-                emit(text[index:])
+                emit_text(text[index:])
                 break
             raw = text[index + 1:close]
             index = close + 1
@@ -759,48 +1481,116 @@ def _strip_nonvisible_contexts(text):
             body = raw[1:] if closing else raw
             name_match = re.match(r"[a-zA-Z][\w-]*", body)
             name = name_match.group(0).lower()
+            attrs = body[name_match.end():]
             if closing:
-                if name in stack:
+                if name_counts.get(name):
                     # Pop up to and including the match, so
                     # a mismatched inner element cannot keep
                     # later text suppressed, and an inner
                     # close cannot unsuppress the outer.
-                    while stack.pop() != name:
-                        pass
-            elif stack:
-                # Nested inside a suppressed element: track
-                # it so its close does not end suppression.
-                # A self-closing slash on a non-void element
-                # is ignored by HTML parsers, so it is
-                # ignored here too.
-                if name not in _VOID_TAGS:
-                    stack.append(name)
-            elif _tag_invisible(name, body[name_match.end():]):
-                emit(" ")
-                if name not in _VOID_TAGS:
-                    stack.append(name)
-            # A visible tag is dropped with no replacement.
-    return "".join(rendered)
+                    while stack:
+                        entry = stack.pop()
+                        name_counts[entry[0]] -= 1
+                        if entry[1] == "invisible":
+                            invisible_count -= 1
+                        elif entry[1] == "details-closed":
+                            details_pending -= 1
+                        elif entry[1] == "summary":
+                            details_pending += 1
+                        if entry[0] == name:
+                            break
+                if name in _BLOCK_TAGS and not block_depth \
+                        and (not is_invisible()
+                             or name == "summary"):
+                    append_chunk("assert", "\n\n")
+                continue
+            if name in _LITERAL_TAGS:
+                # Literal content to the matching close
+                # tag (or EOF): visible, non-asserting,
+                # never scanned as markdown/HTML, so a
+                # ~~ or <!-- inside code stays visible
+                # text instead of retracting/hiding it.
+                close_match = re.search(
+                    rf"</{name}\s*>", text[index:],
+                    re.I)
+                if close_match:
+                    content = text[index:
+                                   index + close_match.start()]
+                    index += close_match.end()
+                else:
+                    content = text[index:]
+                    index = end_of_text
+                content = _strip_html_tags(content)
+                if is_invisible():
+                    emit_base_space()
+                elif block_depth:
+                    append_chunk("nonassert-block",
+                                 " " + content + " ")
+                elif name == "code":
+                    emit_nonasserting(
+                        content, "literal-html-inline")
+                else:
+                    append_chunk("assert", "\n\n")
+                    append_chunk("literal-html-block",
+                                 content)
+                    append_chunk("assert", "\n\n")
+                continue
+            effect = _tag_effect(name, attrs)
+            if name == "summary" and stack \
+                    and stack[-1][0] == "details" \
+                    and stack[-1][1] == "details-closed":
+                if not stack[-1][2]:
+                    # The first summary child is the one
+                    # part of a closed details that renders.
+                    stack[-1][2] = True
+                    if effect == "none":
+                        effect = "summary"
+                elif effect == "none":
+                    effect = "invisible"
+            if name in ("img", "area", "input") \
+                    and effect == "none" \
+                    and not is_invisible():
+                alt = re.search(
+                    r"(?<![-\w])alt\s*=\s*"
+                    r"(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+                    attrs, re.I)
+                if alt:
+                    emit_nonasserting(next(
+                        group for group in alt.groups()
+                        if group is not None))
+            if name in _VOID_TAGS:
+                if effect == "invisible":
+                    emit_base_space()
+                continue
+            if name in _BLOCK_TAGS and not block_depth \
+                    and effect != "invisible" \
+                    and (not is_invisible()
+                         or effect == "summary"):
+                append_chunk("assert", "\n\n")
+            stack.append([name, effect, False])
+            name_counts[name] = name_counts.get(name, 0) + 1
+            if effect == "invisible":
+                invisible_count += 1
+                emit_base_space()
+            elif effect == "details-closed":
+                details_pending += 1
+                emit_base_space()
+            elif effect == "summary":
+                details_pending -= 1
+            # A visible tag is dropped with no replacement,
+            # so devel<b>op</b>ment reads as one word.
+    return chunks
 
 
-def _rendered_blocks(text):
-    """(is_heading, segments) blocks (paragraphs, headings,
-    table rows, list items) of token-tuple segments, as
-    rendered.
-
-    HTML entities decoded, NFKC-folded, format (Cf) and
-    combining-mark/variation-selector (Mn/Me) characters
-    stripped outright rather than rejoined pairwise, so
-    any number of marks inside a word still reads as
-    that word. Segments split on sentence/clause ends
-    (. ! ? ;) only; dots between digits (versions,
-    decimals) and inside initialisms (e.g., i.e.) do
-    not split -- merging segments only makes the exact
-    pin stricter -- and no abbreviation list is
-    consulted: "cf." ends its segment like any dot,
-    which is safe because judgement is per segment."""
-    text = _strip_nonvisible_contexts(text)
-    text = html.unescape(html.unescape(text))
+def _normalize_segment_text(text, literal_markdown=False):
+    """Rendered-text normalization: HTML entities decoded
+    (except in markdown code, where an entity is literal
+    characters), NFKC-folded, format (Cf) and combining-
+    mark/variation-selector (Mn/Me) characters stripped
+    outright rather than rejoined pairwise, so any number
+    of marks inside a word still reads as that word."""
+    if not literal_markdown:
+        text = html.unescape(html.unescape(text))
     text = unicodedata.normalize("NFKC", text).casefold()
     text = text.translate(_CONFUSABLES)
     text = "".join(
@@ -811,37 +1601,173 @@ def _rendered_blocks(text):
     text = re.sub(r"\b(?:[a-z]\.){2,}",
                   lambda m: m.group(0).replace(".", "\x00"),
                   text)
+    return text
+
+
+def _segments_of(text, literal=False):
+    """Token-tuple segments of normalized text. Segments
+    split on sentence/clause ends (. ! ? ;) only; dots
+    between digits (versions, decimals) and inside
+    initialisms (e.g., i.e.) do not split -- merging
+    segments only makes the exact pin stricter -- and no
+    abbreviation list is consulted: "cf." ends its
+    segment like any dot, which is safe because
+    judgement is per segment. Literal code splits only
+    where a terminator is followed by whitespace or a
+    line end, so a path like docs/TRACKER.md stays one
+    segment while "It was yanked. It is signed." in a
+    code block still splits into its sentences."""
+    if literal:
+        parts = []
+        for line in text.splitlines():
+            parts.extend(re.split(r"[.!?;]+(?=\s|$)", line))
+    else:
+        parts = re.split(r"[.!?;]+", text)
+    segments = []
+    for part in parts:
+        tokens = tuple(
+            tok.replace("\x00", ".")
+            for tok in re.findall(
+                r"[a-z0-9]+(?:\x00[0-9]+)*", part))
+        if tokens:
+            segments.append(tokens)
+    return segments
+
+
+def _rendered_blocks(text):
+    """(is_heading, [(segment, asserting), ...]) blocks
+    (paragraphs, headings, table rows, list items, and
+    visible-but-non-asserting blocks) in document order,
+    as rendered. Inline non-asserting segments (code
+    spans, image alt) are interleaved at the segment
+    position they occupy in their paragraph, so a code
+    span after the claim is judged after it and one
+    before it in its section is judged there, without
+    splitting the asserting segment around it."""
+    chunks = _classify_contexts(text)
     blocks = []
     paragraph = []
+    queued = []  # [insert_at, segment, defer]
+    line_buffer = ""
+    # Running sentence-terminator counts (paragraph lines
+    # and the current partial line) and the partial
+    # line's stripped head, maintained incrementally so
+    # positioning an inline non-asserting segment is O(1)
+    # in paragraph size -- rescanning the paragraph per
+    # code span was quadratic on a code-span flood.
+    paragraph_terms = 0
+    line_terms = 0
+    line_head = ""
 
-    def flush(is_heading=False):
-        if not paragraph:
-            return
-        segments = []
-        for part in re.split(r"[.!?;]+",
-                             " ".join(paragraph)):
-            tokens = tuple(
-                tok.replace("\x00", ".")
-                for tok in re.findall(
-                    r"[a-z0-9]+(?:\x00[0-9]+)*", part))
-            if tokens:
-                segments.append(tokens)
-        if segments:
-            blocks.append((is_heading, segments))
+    def flush(is_heading=False, defer_queued=False):
+        nonlocal paragraph_terms
+        segments = [(segment, True) for segment in
+                    _segments_of(" ".join(paragraph))]
+        ready = [entry for entry in queued
+                 if not (defer_queued and entry[2])]
+        queued[:] = [entry for entry in queued
+                     if defer_queued and entry[2]]
+        merged = []
+        ready_index = 0
+        for position, segment in enumerate(segments):
+            while ready_index < len(ready) \
+                    and ready[ready_index][0] <= position:
+                merged.append((ready[ready_index][1], False))
+                ready_index += 1
+            merged.append(segment)
+        while ready_index < len(ready):
+            merged.append((ready[ready_index][1], False))
+            ready_index += 1
+        if merged:
+            blocks.append((is_heading, merged))
         paragraph.clear()
+        paragraph_terms = 0
 
-    for line in text.splitlines():
+    def append_paragraph_line(line):
+        nonlocal paragraph_terms
+        paragraph.append(line)
+        paragraph_terms += len(re.findall(r"[.!?;]+", line))
+
+    def process_line(line):
         stripped = line.strip()
         if not stripped:
             flush()
         elif stripped.startswith(("#", "|")) or re.match(
                 r"(?:[-*+]|\d+[.)])\s", stripped):
-            flush()
-            paragraph.append(line)
+            # Queued segments from this line itself (a code
+            # span in the heading/row/item) wait for the
+            # line's own flush; earlier ones flush with
+            # the paragraph before it.
+            flush(defer_queued=True)
+            append_paragraph_line(line)
             flush(is_heading=bool(
                 re.match(r"#{1,6}(?:\s|$)", stripped)))
         else:
-            paragraph.append(line)
+            append_paragraph_line(line)
+
+    for kind, chunk in chunks:
+        if kind == "assert":
+            normalized = _normalize_segment_text(chunk)
+            if not normalized.strip() \
+                    and "\n" not in normalized \
+                    and line_buffer.endswith(" "):
+                continue  # collapse separator spaces
+            if "\n" in normalized:
+                line_buffer += normalized
+                while "\n" in line_buffer:
+                    line, line_buffer = line_buffer.split(
+                        "\n", 1)
+                    process_line(line)
+                line_terms = len(
+                    re.findall(r"[.!?;]+", line_buffer))
+                line_head = line_buffer.strip()[:16]
+            else:
+                if line_buffer[-1:] in ".!?;" \
+                        and normalized[:1] in ".!?;":
+                    line_terms -= 1  # one terminator group
+                line_terms += len(
+                    re.findall(r"[.!?;]+", normalized))
+                if len(line_head) < 16:
+                    line_head = (
+                        line_head + normalized
+                        if line_head
+                        else normalized.lstrip())[:16]
+                line_buffer += normalized
+        elif kind in ("nonassert-inline", "literal-inline",
+                      "literal-html-inline"):
+            normalized = _normalize_segment_text(
+                chunk, literal_markdown=kind == "literal-inline")
+            # Segment position inside the current
+            # paragraph: sentence terminators already
+            # seen in it (in the line itself, for a
+            # heading/row/item line).
+            defer = bool(
+                line_head.startswith(("#", "|"))
+                or re.match(r"(?:[-*+]|\d+[.)])\s",
+                            line_head))
+            insert_at = line_terms if defer \
+                else paragraph_terms + line_terms
+            for segment in _segments_of(
+                    normalized,
+                    literal=kind != "nonassert-inline"):
+                queued.append([insert_at, segment, defer])
+        else:  # a visible-but-non-asserting block
+            if line_buffer:
+                process_line(line_buffer)
+                line_buffer = ""
+            flush()
+            normalized = _normalize_segment_text(
+                chunk,
+                literal_markdown=kind == "literal-block")
+            literal = kind in ("literal-block",
+                               "literal-html-block")
+            for part in re.split(r"\n\s*\n", normalized):
+                segments = [(segment, False) for segment in
+                            _segments_of(part, literal=literal)]
+                if segments:
+                    blocks.append((False, segments))
+    if line_buffer:
+        process_line(line_buffer)
     flush()
     return blocks
 
@@ -853,9 +1779,12 @@ def latest_release_problems(root):
     the pin set when its position or trigger calls for
     judgement; work is linear in doc size and reported
     problems are capped, so a flood cannot stall or
-    flood the checker. A missing canonical claim fails;
-    when offending segments already explain the absence
-    they are the report (one problem per segment)."""
+    flood the checker. Only an asserting segment can be
+    the canonical claim; visible-but-non-asserting
+    segments are judged for contradictions on the same
+    rules. A missing canonical claim fails; when
+    offending segments already explain the absence they
+    are the report (one problem per segment)."""
     path = root / "docs/ARCHITECTURE.md"
     if not path.exists():
         return []
@@ -863,12 +1792,13 @@ def latest_release_problems(root):
         blocks = _rendered_blocks(read_md_bounded(path))
     except ValueError as error:
         return [f"ARCHITECTURE latest-release guard: {error}"]
-    flat = [(is_heading, segment)
+    flat = [(is_heading, segment, asserting)
             for is_heading, segments in blocks
-            for segment in segments]
+            for segment, asserting in segments]
     canonical_at = next(
-        (i for i, (_, segment) in enumerate(flat)
-         if segment == _CANONICAL_SEGMENT), None)
+        (i for i, (_, segment, asserting) in enumerate(flat)
+         if asserting and segment == _CANONICAL_SEGMENT),
+        None)
     # The claim's section starts at the nearest preceding
     # heading (inclusive), or at the doc start when the
     # claim precedes every heading.
@@ -880,8 +1810,10 @@ def latest_release_problems(root):
                 break
     problems = []
     offending = 0
-    for i, (is_heading, segment) in enumerate(flat):
-        if segment in _PINNED_SEGMENTS:
+    for i, (is_heading, segment, asserting) in enumerate(flat):
+        if segment in _PINNED_SEGMENTS or (
+                not asserting
+                and segment in _PINNED_NONASSERTING_SEGMENTS):
             continue
         if canonical_at is not None and i > canonical_at:
             where = "after the latest-release claim"
@@ -896,6 +1828,8 @@ def latest_release_problems(root):
                     "develop segment"
         else:
             continue
+        if not asserting:
+            where += " (visible non-asserting context)"
         offending += 1
         if len(problems) < 20:
             problems.append(
@@ -3034,6 +3968,183 @@ def self_test():
                 parked)
             problems = latest_release_problems(honesty)
             assert problems, parked
+        # Visible-but-non-asserting contexts (review
+        # round 7): footnote definitions, blockquotes,
+        # fenced/indented/inline code, pre/code elements,
+        # and image alt text cannot satisfy the claim, but
+        # a contradiction a reader sees there after the
+        # claim is judged like any other tail segment.
+        for tail in (
+                "\n\n[^1]: It was yanked.\n",
+                "[^1]\n\n[^1]: It was yanked.\n",
+                "\n\n> It was yanked.\n",
+                "\n\n```\nIt was yanked.\n```\n",
+                "\n\n~~~\nIt was yanked.\n~~~\n",
+                "\n\n    It was yanked.\n",
+                "\n\n`It was yanked.`\n",
+                " `It was yanked.`\n",
+                "\n\n![It was yanked](x.png)\n",
+                "\n\n![It was yanked][img]\n\n[img]: x.png\n",
+                '\n\n<img src="x.png" alt="It was yanked">\n',
+                "\n\n<pre>It was yanked.</pre>\n",
+                "\n\n<code>It was yanked.</code>\n",
+                # Literal code content is not re-scanned:
+                # ~~ inside pre is visible text, not a
+                # retraction of it.
+                "\n\n<pre>~~It was yanked.~~</pre>\n",
+                "\n\n[^1]: Note.\n\n    It was yanked.\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                correct_claim + "." + tail)
+            problems = latest_release_problems(honesty)
+            assert problems, tail
+        for parked in (
+                "[^1]: " + correct_claim + "\n",
+                "> " + correct_claim + "\n",
+                "```\n" + correct_claim + "\n```\n",
+                "    " + correct_claim + "\n",
+                "`" + correct_claim + "`\n",
+                "![" + correct_claim + "](x.png)\n",
+                "<pre>" + correct_claim + "</pre>\n",
+                "<code>" + correct_claim + "</code>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        # Truly invisible contradictions still pass: HTML
+        # comments, strikethrough/del, hidden elements,
+        # and the non-rendered content of a closed
+        # dialog/details and noscript.
+        for tail in (
+                "\n\n<!-- It was yanked. -->\n",
+                "\n\n~~It was yanked.~~\n",
+                "\n\n<del>It was yanked.</del>\n",
+                "\n\n<span hidden>It was yanked.</span>\n",
+                "\n\n<dialog>It was yanked.</dialog>\n",
+                "\n\n<details><summary>Live detail</summary>"
+                "It was yanked.</details>\n",
+                "\n\n<noscript>It was yanked.</noscript>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                correct_claim + "." + tail)
+            assert latest_release_problems(honesty) == [], tail
+        # Element-state judgement: a closed dialog, a
+        # closed details (summary only renders), and
+        # noscript cannot park the claim; the summary of
+        # a closed details is visible text, judged as a
+        # contradiction and able to carry the claim; an
+        # open dialog/details claim counts.
+        for parked in (
+                "<dialog>" + correct_claim + "</dialog>\n",
+                "<details><summary>Notes</summary>"
+                + correct_claim + "</details>\n",
+                "<noscript>" + correct_claim
+                + "</noscript>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            correct_claim
+            + ".\n\n<details><summary>It was yanked"
+            "</summary>hidden</details>\n")
+        assert latest_release_problems(honesty)
+        for visible in (
+                correct_claim + ".\n",
+                "<details><summary>" + correct_claim
+                + "</summary>hidden</details>\n",
+                "<dialog open>" + correct_claim
+                + "</dialog>\n",
+                "<details open><summary>Current status "
+                "(honest)</summary>" + correct_claim
+                + ".</details>\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                visible)
+            assert latest_release_problems(honesty) == [], \
+                visible
+        # Invisible-by-style judged by rendering category
+        # over effective declarations, not by spelling:
+        # alpha channels in any color function/hex
+        # length, degenerate transforms, filter opacity,
+        # zero-area clipping, zero box with clipped
+        # overflow, far off-screen displacement, zero
+        # scale/zoom/font-size, and text color identical
+        # to the background in the same style.
+        for style in (
+                "color:hsla(0,0%,0%,0)",
+                "color:#0000",
+                "color:#00000000",
+                "color:rgb(0 0 0 / 0%)",
+                "color:hsl(0 0% 0% / 0)",
+                "color:lab(0% 0 0 / 0)",
+                "transform:scale(0)",
+                "transform:scale(1,0)",
+                "transform:scaleX(0)",
+                "transform:matrix(0,0,0,0,0,0)",
+                "transform:rotateX(90deg)",
+                "transform:rotateY(0.25turn)",
+                "transform:translateX(-9999px)",
+                "filter:opacity(0)",
+                "filter:blur(2px) opacity(0%)",
+                "clip-path:inset(100%)",
+                "clip-path:inset(50% 0 50% 0)",
+                "clip-path:circle(0)",
+                "clip-path:polygon(0 0, 0 0, 0 0)",
+                "width:0;height:0;overflow:hidden",
+                "height:0;overflow-y:hidden",
+                "max-width:0;overflow-x:clip",
+                "position:absolute;left:-9999px",
+                "position:fixed;top:-999em",
+                "text-indent:-9999px",
+                "margin-left:-9999px",
+                "scale:0",
+                "scale:1 0",
+                "zoom:0",
+                "opacity:calc(0)",
+                "opacity:0!important;opacity:1",
+                "font-size:0px",
+                "font:0/0 sans-serif",
+                "color:#fff;background-color:#fff",
+                "color:white;background:white",
+                "-webkit-transform:scale(0)",
+                "clip:rect(0,0,0,0);position:absolute",
+                "inset:-9999px;position:absolute",
+                "translate:-9999px 0",
+                "fill:transparent",
+                "color:/*x*/transparent"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            problems = latest_release_problems(honesty)
+            assert problems, style
+        # Benign visible styles still carry the claim,
+        # including cascade neighbours: a later or
+        # !important visible declaration wins, a zero box
+        # without clipped overflow spills visibly, and an
+        # offset without positioning does not move text.
+        for style in (
+                "color:#000",
+                "color:hsla(0,0%,0%,1)",
+                "color:#000f",
+                "opacity:1",
+                "opacity:0;opacity:1",
+                "opacity:1!important;opacity:0",
+                "opacity:0;opacity:1!important",
+                "transform:scale(1)",
+                "transform:rotateX(0deg)",
+                "width:0;overflow:visible",
+                "height:0",
+                "position:absolute;left:0",
+                "left:-9999px",
+                "clip-path:inset(10%)",
+                "font-size:12px",
+                "color:#000;background-color:#fff",
+                "display:block",
+                "text-indent:0",
+                "filter:opacity(1)"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                f'<span style="{style}">'
+                + correct_claim + "</span>\n")
+            assert latest_release_problems(honesty) == [], \
+                style
         # Perf guard: one segment repeating a trigger
         # thousands of times is judged in a single pass
         # (the previous per-trigger rescan was quadratic:
