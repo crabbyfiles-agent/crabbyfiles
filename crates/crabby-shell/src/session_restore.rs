@@ -2454,3 +2454,464 @@ mod readiness_digest_tests {
         assert_eq!(d.missing_app_windows, 1);
     }
 }
+
+// ------------------------------------------------- timeline + session diff
+//
+// Two more pure planners over the restore model. The
+// timeline turns a restore plan's waves into cumulative
+// start/finish offsets a login progress surface can show;
+// the session diff compares two snapshots app-by-app so a
+// "what changed since last session" surface needs no
+// titles. Both are counts/offsets only: no app id, title,
+// or monitor name is echoed, and every scan is capped so
+// a forged plan/snapshot cannot make planning quadratic
+// or unbounded.
+
+/// Most waves one timeline plan expands.
+pub const MAX_RESTORE_TIMELINE_WAVES: usize = 64;
+/// Most steps counted inside one wave.
+pub const MAX_RESTORE_TIMELINE_STEPS_PER_WAVE: usize = 256;
+/// Longest assumed per-launch duration honoured, ms.
+pub const MAX_ASSUMED_LAUNCH_MS: u32 = 60_000;
+
+/// One wave placed on the restore timeline. Offsets are
+/// milliseconds after login; `delay_ms` in a wave is the
+/// gap after the previous wave's start, so starts are the
+/// running sum of delays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreWaveTiming {
+    pub wave_index: usize,
+    pub start_offset_ms: u64,
+    /// Start plus the assumed launch duration when the
+    /// wave launches/places anything, else the start.
+    pub finish_offset_ms: u64,
+    pub launches: usize,
+    pub placements: usize,
+    pub skips: usize,
+}
+
+/// Cumulative pacing timeline for a restore plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreTimelinePlan {
+    pub waves: Vec<RestoreWaveTiming>,
+    pub total_waves: usize,
+    pub omitted_waves: usize,
+    /// Steps past the per-wave cap, across scanned waves.
+    pub omitted_steps: usize,
+    pub total_launches: usize,
+    pub total_placements: usize,
+    /// Skips inside waves plus the plan's skip report.
+    pub total_skips: usize,
+    pub omitted_skips: usize,
+    /// Largest launches+placements starting together.
+    pub peak_parallel: usize,
+    pub first_start_offset_ms: Option<u64>,
+    pub last_finish_offset_ms: Option<u64>,
+    pub assumed_launch_ms: u32,
+    pub truncated: bool,
+}
+
+impl RestoreTimelinePlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "restore timeline: {} launch(es), {} placement(s), {} skip(s) \
+             across {} wave(s), peak {} parallel{}",
+            self.total_launches,
+            self.total_placements,
+            self.total_skips,
+            self.total_waves,
+            self.peak_parallel,
+            if self.truncated { ", truncated" } else { "" }
+        )
+    }
+}
+
+/// Build the pacing timeline for `plan`, assuming each
+/// launch/placement takes `assumed_launch_ms` (clamped to
+/// `MAX_ASSUMED_LAUNCH_MS`). Waves past
+/// `MAX_RESTORE_TIMELINE_WAVES` and steps past the
+/// per-wave cap are counted as omitted, never scanned;
+/// offsets saturate instead of wrapping on forged delays.
+/// Planning only: nothing is launched or placed.
+pub fn plan_restore_timeline(
+    plan: &SessionRestorePlan,
+    assumed_launch_ms: u32,
+) -> RestoreTimelinePlan {
+    let assumed_launch_ms = assumed_launch_ms.min(MAX_ASSUMED_LAUNCH_MS);
+    let mut out = RestoreTimelinePlan {
+        total_waves: plan.waves.len().min(MAX_RESTORE_TIMELINE_WAVES),
+        omitted_waves: plan.waves.len().saturating_sub(MAX_RESTORE_TIMELINE_WAVES),
+        total_skips: plan.skips.len().min(MAX_SAVED_WINDOWS),
+        omitted_skips: plan.skips.len().saturating_sub(MAX_SAVED_WINDOWS),
+        assumed_launch_ms,
+        truncated: plan.waves.len() > MAX_RESTORE_TIMELINE_WAVES
+            || plan.skips.len() > MAX_SAVED_WINDOWS,
+        ..Default::default()
+    };
+    let mut start_offset_ms: u64 = 0;
+    for (wave_index, wave) in plan
+        .waves
+        .iter()
+        .take(MAX_RESTORE_TIMELINE_WAVES)
+        .enumerate()
+    {
+        start_offset_ms = start_offset_ms.saturating_add(u64::from(wave.delay_ms));
+        let mut timing = RestoreWaveTiming {
+            wave_index,
+            start_offset_ms,
+            finish_offset_ms: start_offset_ms,
+            ..Default::default()
+        };
+        out.omitted_steps = out.omitted_steps.saturating_add(
+            wave.steps
+                .len()
+                .saturating_sub(MAX_RESTORE_TIMELINE_STEPS_PER_WAVE),
+        );
+        if wave.steps.len() > MAX_RESTORE_TIMELINE_STEPS_PER_WAVE {
+            out.truncated = true;
+        }
+        for step in wave.steps.iter().take(MAX_RESTORE_TIMELINE_STEPS_PER_WAVE) {
+            match step {
+                SessionStep::Launch { .. } => timing.launches += 1,
+                SessionStep::PlaceExisting { .. } => timing.placements += 1,
+                SessionStep::Skip { .. } => timing.skips += 1,
+            }
+        }
+        if timing.launches + timing.placements > 0 {
+            timing.finish_offset_ms = start_offset_ms.saturating_add(u64::from(assumed_launch_ms));
+        }
+        out.total_launches = out.total_launches.saturating_add(timing.launches);
+        out.total_placements = out.total_placements.saturating_add(timing.placements);
+        out.total_skips = out.total_skips.saturating_add(timing.skips);
+        out.peak_parallel = out
+            .peak_parallel
+            .max(timing.launches.saturating_add(timing.placements));
+        out.first_start_offset_ms = out.first_start_offset_ms.or(Some(start_offset_ms));
+        out.last_finish_offset_ms = Some(timing.finish_offset_ms);
+        out.waves.push(timing);
+    }
+    out
+}
+
+/// Counts-only difference between two saved sessions,
+/// judged per distinct app (first window per app wins;
+/// later windows for the same app count as duplicates).
+/// Carries no strings, so it is safe to log or render.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionDiffDigest {
+    pub before_windows: usize,
+    pub after_windows: usize,
+    pub omitted_before_windows: usize,
+    pub omitted_after_windows: usize,
+    pub malformed_before_windows: usize,
+    pub malformed_after_windows: usize,
+    pub duplicate_before_windows: usize,
+    pub duplicate_after_windows: usize,
+    pub before_apps: usize,
+    pub after_apps: usize,
+    /// Apps only in the later / earlier snapshot.
+    pub added_apps: usize,
+    pub removed_apps: usize,
+    pub kept_apps: usize,
+    /// Kept apps whose first window moved or changed.
+    pub workspace_changed_apps: usize,
+    pub monitor_changed_apps: usize,
+    pub state_changed_apps: usize,
+    pub sticky_changed_apps: usize,
+    pub scale_changed_apps: usize,
+    pub geometry_changed_apps: usize,
+    /// Title differs within the bounded comparison
+    /// (byte length plus the first `MAX_TITLE_CHARS`).
+    pub title_changed_apps: usize,
+    pub crash_count_increased_apps: usize,
+    /// Kept apps with no counted change at all.
+    pub unchanged_apps: usize,
+    pub truncated: bool,
+}
+
+impl SessionDiffDigest {
+    pub fn summary(&self) -> String {
+        format!(
+            "session diff: {} added, {} removed, {} kept app(s) \
+             ({} unchanged){}",
+            self.added_apps,
+            self.removed_apps,
+            self.kept_apps,
+            self.unchanged_apps,
+            if self.truncated { ", truncated" } else { "" }
+        )
+    }
+}
+
+/// Bounded text equality: byte lengths must match and the
+/// first `cap_chars` chars must match, so a forged huge
+/// title/monitor name is never scanned end to end. Two
+/// over-cap strings with the same length and prefix judge
+/// equal; that is the documented bound, not a leak.
+fn bounded_text_eq(a: &str, b: &str, cap_chars: usize) -> bool {
+    a.len() == b.len() && a.chars().take(cap_chars).eq(b.chars().take(cap_chars))
+}
+
+/// Index one snapshot by folded app id, first window per
+/// app, capped at `MAX_SAVED_WINDOWS` scanned windows.
+/// Returns the index plus (malformed, duplicate) counts.
+fn diff_index<'a>(session: &'a SavedSession) -> (BTreeMap<String, &'a SavedWindow>, usize, usize) {
+    let mut index: BTreeMap<String, &SavedWindow> = BTreeMap::new();
+    let (mut malformed, mut duplicates) = (0usize, 0usize);
+    for window in session.windows.iter().take(MAX_SAVED_WINDOWS) {
+        if !readiness_app_id_ok(&window.app_id) {
+            malformed += 1;
+            continue;
+        }
+        let folded = window.app_id.trim().to_ascii_lowercase();
+        if index.contains_key(&folded) {
+            duplicates += 1;
+        } else {
+            index.insert(folded, window);
+        }
+    }
+    (index, malformed, duplicates)
+}
+
+/// Diff two saved sessions app-by-app. Pure and
+/// planning-only; neither snapshot is mutated and no
+/// title, app id, or monitor name reaches the result.
+pub fn diff_saved_sessions(before: &SavedSession, after: &SavedSession) -> SessionDiffDigest {
+    let (before_index, malformed_before, duplicate_before) = diff_index(before);
+    let (after_index, malformed_after, duplicate_after) = diff_index(after);
+    let mut out = SessionDiffDigest {
+        before_windows: before.windows.len().min(MAX_SAVED_WINDOWS),
+        after_windows: after.windows.len().min(MAX_SAVED_WINDOWS),
+        omitted_before_windows: before.windows.len().saturating_sub(MAX_SAVED_WINDOWS),
+        omitted_after_windows: after.windows.len().saturating_sub(MAX_SAVED_WINDOWS),
+        malformed_before_windows: malformed_before,
+        malformed_after_windows: malformed_after,
+        duplicate_before_windows: duplicate_before,
+        duplicate_after_windows: duplicate_after,
+        before_apps: before_index.len(),
+        after_apps: after_index.len(),
+        truncated: before.windows.len() > MAX_SAVED_WINDOWS
+            || after.windows.len() > MAX_SAVED_WINDOWS,
+        ..Default::default()
+    };
+    for (app, after_window) in &after_index {
+        let Some(before_window) = before_index.get(app) else {
+            out.added_apps += 1;
+            continue;
+        };
+        out.kept_apps += 1;
+        let mut changed = false;
+        let mut note = |differs: bool, counter: &mut usize| {
+            if differs {
+                *counter += 1;
+                changed = true;
+            }
+        };
+        note(
+            before_window.workspace != after_window.workspace,
+            &mut out.workspace_changed_apps,
+        );
+        note(
+            !bounded_text_eq(
+                &before_window.monitor_name,
+                &after_window.monitor_name,
+                MAX_APP_ID_CHARS,
+            ),
+            &mut out.monitor_changed_apps,
+        );
+        note(
+            before_window.state != after_window.state,
+            &mut out.state_changed_apps,
+        );
+        note(
+            before_window.sticky != after_window.sticky,
+            &mut out.sticky_changed_apps,
+        );
+        note(
+            before_window.scale_milli != after_window.scale_milli,
+            &mut out.scale_changed_apps,
+        );
+        note(
+            before_window.geometry != after_window.geometry,
+            &mut out.geometry_changed_apps,
+        );
+        note(
+            !bounded_text_eq(&before_window.title, &after_window.title, MAX_TITLE_CHARS),
+            &mut out.title_changed_apps,
+        );
+        note(
+            after_window.crash_count > before_window.crash_count,
+            &mut out.crash_count_increased_apps,
+        );
+        if !changed {
+            out.unchanged_apps += 1;
+        }
+    }
+    out.removed_apps = out.before_apps.saturating_sub(out.kept_apps);
+    out
+}
+
+#[cfg(test)]
+mod timeline_diff_tests {
+    use super::*;
+
+    fn launch(app: &str) -> SessionStep {
+        SessionStep::Launch {
+            app_id: app.into(),
+            title: String::new(),
+            workspace: 0,
+            monitor_index: 0,
+            target: Geo::new(0, 0, 800, 600),
+            state: LayoutWindowState::Normal,
+            sticky: false,
+            monitor_fallback: false,
+            scale_changed: false,
+        }
+    }
+
+    fn plan(waves: Vec<LaunchWave>, skips: Vec<SessionStep>) -> SessionRestorePlan {
+        SessionRestorePlan {
+            verdict: SessionVerdict::Partial,
+            waves,
+            skips,
+            warnings: Vec::new(),
+            active_workspace: 0,
+            focus_app: None,
+            mru_apps: Vec::new(),
+            session_age_secs: 0,
+            clean_shutdown: true,
+        }
+    }
+
+    #[test]
+    fn timeline_accumulates_wave_starts_and_peak() {
+        let p = plan(
+            vec![
+                LaunchWave {
+                    delay_ms: 0,
+                    steps: vec![launch("a"), launch("b")],
+                },
+                LaunchWave {
+                    delay_ms: 400,
+                    steps: vec![launch("c")],
+                },
+                LaunchWave {
+                    delay_ms: 400,
+                    steps: vec![SessionStep::Skip {
+                        app_id: "d".into(),
+                        reason: "missing".into(),
+                    }],
+                },
+            ],
+            vec![SessionStep::Skip {
+                app_id: "e".into(),
+                reason: "quarantined".into(),
+            }],
+        );
+        let t = plan_restore_timeline(&p, 1_500);
+        assert_eq!(t.total_waves, 3);
+        assert_eq!(
+            t.waves
+                .iter()
+                .map(|w| w.start_offset_ms)
+                .collect::<Vec<_>>(),
+            vec![0, 400, 800]
+        );
+        assert_eq!(t.waves[0].finish_offset_ms, 1_500);
+        // A skip-only wave finishes at its start.
+        assert_eq!(t.waves[2].finish_offset_ms, 800);
+        assert_eq!(
+            (t.total_launches, t.total_placements, t.total_skips),
+            (3, 0, 2)
+        );
+        assert_eq!(t.peak_parallel, 2);
+        assert_eq!(t.first_start_offset_ms, Some(0));
+        assert_eq!(t.last_finish_offset_ms, Some(800));
+        assert!(t.summary().contains("3 launch(es)"));
+        // Empty plan: no offsets invented.
+        let empty = plan_restore_timeline(&plan(Vec::new(), Vec::new()), 100);
+        assert_eq!(empty.first_start_offset_ms, None);
+        assert_eq!(empty.last_finish_offset_ms, None);
+    }
+
+    #[test]
+    fn timeline_forged_plan_is_capped_and_saturates() {
+        let waves = (0..MAX_RESTORE_TIMELINE_WAVES + 10)
+            .map(|_| LaunchWave {
+                delay_ms: u32::MAX,
+                steps: (0..MAX_RESTORE_TIMELINE_STEPS_PER_WAVE + 5)
+                    .map(|i| launch(&format!("app{i}")))
+                    .collect(),
+            })
+            .collect();
+        let t = plan_restore_timeline(&plan(waves, Vec::new()), u32::MAX);
+        assert_eq!(t.total_waves, MAX_RESTORE_TIMELINE_WAVES);
+        assert_eq!(t.omitted_waves, 10);
+        assert_eq!(t.omitted_steps, MAX_RESTORE_TIMELINE_WAVES * 5);
+        assert_eq!(t.assumed_launch_ms, MAX_ASSUMED_LAUNCH_MS);
+        assert!(t.truncated);
+        // Saturating offsets: monotone, never wrapped.
+        assert!(t
+            .waves
+            .windows(2)
+            .all(|w| w[1].start_offset_ms >= w[0].start_offset_ms));
+    }
+
+    fn window(app: &str, title: &str) -> SavedWindow {
+        let mut w = SavedWindow::new(app, 0, RelativeGeo::new(0, 0, 500, 500));
+        w.title = title.into();
+        w
+    }
+
+    #[test]
+    fn session_diff_counts_added_removed_and_changes() {
+        let mut before = SavedSession::new(100, true);
+        let mut editor = window("Editor", "notes");
+        editor.monitor_name = "DP-1".into();
+        before.windows = vec![editor, window("term", "shell"), window("gone", "x")];
+        let mut after = SavedSession::new(200, true);
+        let mut editor2 = window("editor", "notes v2");
+        editor2.workspace = 2;
+        editor2.monitor_name = "DP-2".into();
+        editor2.crash_count = 1;
+        after.windows = vec![editor2, window("term", "shell"), window("new-app", "y")];
+        let d = diff_saved_sessions(&before, &after);
+        assert_eq!((d.before_apps, d.after_apps), (3, 3));
+        assert_eq!(
+            (d.added_apps, d.removed_apps, d.kept_apps, d.unchanged_apps),
+            (1, 1, 2, 1)
+        );
+        assert_eq!(d.workspace_changed_apps, 1);
+        assert_eq!(d.monitor_changed_apps, 1);
+        assert_eq!(d.title_changed_apps, 1);
+        assert_eq!(d.crash_count_increased_apps, 1);
+        assert_eq!(d.state_changed_apps, 0);
+        assert!(d.summary().contains("1 added"));
+    }
+
+    #[test]
+    fn session_diff_forged_and_sensitive_text_never_echoes() {
+        let marker = format!("marker-{}", "s".repeat(48));
+        let mut before = SavedSession::new(0, false);
+        before.windows = (0..MAX_SAVED_WINDOWS + 9)
+            .map(|i| {
+                let mut w = window(&format!("app{i}"), &marker);
+                w.monitor_name = marker.clone();
+                w
+            })
+            .collect();
+        before.windows[1] = window("app0", &marker); // duplicate app
+        before.windows[2] = window("  ", &marker); // malformed id
+        let after = before.clone();
+        let d = diff_saved_sessions(&before, &after);
+        assert_eq!(d.before_windows, MAX_SAVED_WINDOWS);
+        assert_eq!(d.omitted_before_windows, 9);
+        assert_eq!(d.duplicate_before_windows, 1);
+        assert_eq!(d.malformed_before_windows, 1);
+        assert_eq!(d.kept_apps, d.before_apps);
+        assert_eq!(d.unchanged_apps, d.kept_apps);
+        assert!(d.truncated);
+        assert!(!format!("{d:?}").contains(&marker));
+        assert!(!d.summary().contains(&marker));
+    }
+}

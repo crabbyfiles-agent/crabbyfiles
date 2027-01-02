@@ -1773,3 +1773,444 @@ mod search_plan_digest_tests {
         assert!(digest.summary().contains("30 pin(s)"));
     }
 }
+
+// ------------------------------------------------- grid paging + retention
+//
+// Two more pure planners for the Start surface. The grid
+// pager turns the ordered pin/folder cells into one page of
+// row/column coordinates a renderer (or keyboard focus
+// walker) can consume without re-deriving layout; the
+// retention planner decides which Recommended items a
+// housekeeping pass may drop. Neither mutates its input,
+// labels are sanitised/capped before they leave, and every
+// scan is capped so a forged store cannot make planning
+// quadratic or unbounded.
+
+/// Most cells one grid page holds, whatever is requested.
+pub const MAX_START_GRID_PAGE_CELLS: usize = 48;
+/// Most expired ids one retention plan lists for the host
+/// to drop; the counts stay exact past the cap.
+pub const MAX_RETENTION_EXPIRE_IDS: usize = 64;
+/// Longest retention age honoured, seconds (ten years);
+/// larger requests clamp instead of overflowing ages.
+pub const MAX_RETENTION_AGE_SECS: i64 = 10 * 365 * 24 * 3600;
+
+/// One top-level grid cell placed on a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartGridCellPlan {
+    /// Index in the full top-level order, not just the page.
+    pub index: usize,
+    /// Row/column within the page, `GRID_COLUMNS` wide.
+    pub row: usize,
+    pub column: usize,
+    pub is_folder: bool,
+    /// Apps behind the cell: folder size, or 1 for an app.
+    pub app_count: usize,
+    /// Sanitised, capped display label (never raw text).
+    pub label: String,
+}
+
+/// One page of the pinned grid plus honest accounting.
+/// `page_count` is 0 for an empty grid; `page` clamps into
+/// range so a stale page request after unpinning lands on
+/// the last page instead of a blank one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartGridPagePlan {
+    pub cells: Vec<StartGridCellPlan>,
+    pub total_cells: usize,
+    pub app_cells: usize,
+    pub folder_cells: usize,
+    pub page: usize,
+    pub page_count: usize,
+    pub cells_per_page: usize,
+    pub rows_on_page: usize,
+    pub has_previous: bool,
+    pub has_next: bool,
+    /// Order entries naming no pin/folder, or repeated.
+    pub unresolved_cells: usize,
+    /// Order entries past the documented store maxima.
+    pub omitted_cells: usize,
+    pub truncated: bool,
+}
+
+impl StartGridPagePlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "start grid page {}/{}: {} of {} cell(s) ({} app, {} folder){}",
+            if self.page_count == 0 {
+                0
+            } else {
+                self.page + 1
+            },
+            self.page_count,
+            self.cells.len(),
+            self.total_cells,
+            self.app_cells,
+            self.folder_cells,
+            if self.truncated { ", truncated" } else { "" }
+        )
+    }
+}
+
+/// Plan one page of the pinned grid. `cells_per_page` of 0
+/// means the layout's visible pin slots; any other value
+/// clamps to `1..=MAX_START_GRID_PAGE_CELLS`. Resolution
+/// goes through capped lookup maps, never a rescan per
+/// cell, and duplicate/unresolvable order entries are
+/// counted instead of rendered twice.
+pub fn plan_start_grid_page(
+    pins: &StartPins,
+    requested_page: usize,
+    cells_per_page: usize,
+) -> StartGridPagePlan {
+    let cells_per_page = if cells_per_page == 0 {
+        pins.layout.visible_pins()
+    } else {
+        cells_per_page
+    }
+    .clamp(1, MAX_START_GRID_PAGE_CELLS);
+    let order_cap = MAX_START_PINS + MAX_FOLDERS;
+    let mut truncated = pins.order.len() > order_cap
+        || pins.pins.len() > MAX_START_PINS
+        || pins.folders.len() > MAX_FOLDERS;
+    let pin_by_id: std::collections::HashMap<&str, &StartPin> = pins
+        .pins
+        .iter()
+        .take(MAX_START_PINS)
+        .map(|p| (p.app_id.as_str(), p))
+        .collect();
+    let folder_by_id: std::collections::HashMap<&str, &PinFolder> = pins
+        .folders
+        .iter()
+        .take(MAX_FOLDERS)
+        .map(|f| (f.id.as_str(), f))
+        .collect();
+
+    // Resolve the whole (capped) order once, in display
+    // order, so page maths uses the true cell count.
+    let mut resolved: Vec<(bool, usize, String)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut unresolved_cells = 0usize;
+    for key in pins.order.iter().take(order_cap) {
+        if !seen.insert(key.as_str()) {
+            unresolved_cells = unresolved_cells.saturating_add(1);
+            continue;
+        }
+        if let Some(folder_id) = key.strip_prefix("folder:") {
+            match folder_by_id.get(folder_id) {
+                Some(folder) => {
+                    if folder.app_ids.len() > MAX_FOLDER_APPS {
+                        truncated = true;
+                    }
+                    resolved.push((
+                        true,
+                        folder.app_ids.len().min(MAX_FOLDER_APPS),
+                        start_label(&folder.name).unwrap_or_else(|| "Folder".to_string()),
+                    ));
+                }
+                None => unresolved_cells = unresolved_cells.saturating_add(1),
+            }
+        } else {
+            match pin_by_id.get(key.as_str()) {
+                Some(pin) => resolved.push((
+                    false,
+                    1,
+                    start_label(&pin.label).unwrap_or_else(|| "App".to_string()),
+                )),
+                None => unresolved_cells = unresolved_cells.saturating_add(1),
+            }
+        }
+    }
+    let total_cells = resolved.len();
+    let folder_cells = resolved.iter().filter(|c| c.0).count();
+    let page_count = total_cells.div_ceil(cells_per_page);
+    let page = if page_count == 0 {
+        0
+    } else {
+        requested_page.min(page_count - 1)
+    };
+    let start = page.saturating_mul(cells_per_page);
+    let cells: Vec<StartGridCellPlan> = resolved
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(cells_per_page)
+        .map(|(index, (is_folder, app_count, label))| {
+            let on_page = index - start;
+            StartGridCellPlan {
+                index,
+                row: on_page / GRID_COLUMNS,
+                column: on_page % GRID_COLUMNS,
+                is_folder,
+                app_count,
+                label,
+            }
+        })
+        .collect();
+    let rows_on_page = cells.len().div_ceil(GRID_COLUMNS);
+    StartGridPagePlan {
+        has_previous: page > 0,
+        has_next: page + 1 < page_count,
+        cells,
+        total_cells,
+        app_cells: total_cells - folder_cells,
+        folder_cells,
+        page,
+        page_count,
+        cells_per_page,
+        rows_on_page,
+        unresolved_cells,
+        omitted_cells: pins.order.len().saturating_sub(order_cap),
+        truncated,
+    }
+}
+
+/// Retention verdict for the Recommended store: which
+/// items a housekeeping pass may drop, and why. Counts are
+/// exact over the scanned store; only the id list caps.
+/// No labels are carried, so the plan is safe to log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecommendedRetentionPlan {
+    pub scanned_items: usize,
+    pub omitted_items: usize,
+    pub keep_items: usize,
+    pub expire_items: usize,
+    /// Expire reasons, mutually exclusive, in this priority:
+    /// blocked, then dismissed, then duplicate, then aged.
+    pub expire_blocked: usize,
+    pub expire_dismissed: usize,
+    pub expire_duplicate: usize,
+    pub expire_aged: usize,
+    pub expire_apps: usize,
+    pub expire_documents: usize,
+    pub expire_folders: usize,
+    /// Kept despite a future timestamp (clock skew is not
+    /// a reason to prune; the score path clamps it too).
+    pub future_dated_items: usize,
+    /// Items the show toggles currently hide; retention
+    /// alone does not expire them.
+    pub hidden_by_toggle: usize,
+    /// Age of the oldest scanned item, seconds, if any.
+    pub oldest_age_secs: Option<i64>,
+    /// Ids to drop, capped at `MAX_RETENTION_EXPIRE_IDS`.
+    pub expire_ids: Vec<String>,
+    pub truncated: bool,
+}
+
+impl RecommendedRetentionPlan {
+    pub fn summary(&self) -> String {
+        format!(
+            "recommended retention: keep {}, expire {} of {} scanned \
+             ({} blocked, {} dismissed, {} duplicate, {} aged){}",
+            self.keep_items,
+            self.expire_items,
+            self.scanned_items,
+            self.expire_blocked,
+            self.expire_dismissed,
+            self.expire_duplicate,
+            self.expire_aged,
+            if self.truncated { ", truncated" } else { "" }
+        )
+    }
+}
+
+/// Plan Recommended retention at `now_unix`: an item
+/// expires when it is blocked or dismissed (dead weight
+/// the section can never show), when it repeats an earlier
+/// item id, or when its last open is older than
+/// `max_age_secs` (clamped to `0..=MAX_RETENTION_AGE_SECS`).
+/// Future-dated items are kept and counted, never pruned
+/// on a skewed clock. Planning only: the host applies it.
+pub fn plan_recommended_retention(
+    recommended: &Recommended,
+    now_unix: i64,
+    max_age_secs: i64,
+) -> RecommendedRetentionPlan {
+    let max_age_secs = max_age_secs.clamp(0, MAX_RETENTION_AGE_SECS);
+    let mut plan = RecommendedRetentionPlan {
+        scanned_items: recommended.items.len().min(MAX_RECENTS),
+        omitted_items: recommended.items.len().saturating_sub(MAX_RECENTS),
+        truncated: recommended.items.len() > MAX_RECENTS
+            || recommended.dismissed.len() > MAX_DISMISSED
+            || recommended.blocked.len() > MAX_BLOCKED,
+        ..Default::default()
+    };
+    let mut seen: HashSet<&str> = HashSet::new();
+    for item in recommended.items.iter().take(MAX_RECENTS) {
+        let age = now_unix.saturating_sub(item.last_opened_unix);
+        plan.oldest_age_secs = Some(match plan.oldest_age_secs {
+            Some(oldest) => oldest.max(age),
+            None => age,
+        });
+        if age < 0 {
+            plan.future_dated_items = plan.future_dated_items.saturating_add(1);
+        }
+        let hidden = match item.kind {
+            RecentKind::App => !recommended.show_recent_apps,
+            RecentKind::Document | RecentKind::Folder => !recommended.show_recent_documents,
+        };
+        if hidden {
+            plan.hidden_by_toggle = plan.hidden_by_toggle.saturating_add(1);
+        }
+        let duplicate = !seen.insert(item.id.as_str());
+        let reason = if recommended.blocked.contains(&item.id) {
+            Some(&mut plan.expire_blocked)
+        } else if recommended.dismissed.contains(&item.id) {
+            Some(&mut plan.expire_dismissed)
+        } else if duplicate {
+            Some(&mut plan.expire_duplicate)
+        } else if age > max_age_secs {
+            Some(&mut plan.expire_aged)
+        } else {
+            None
+        };
+        match reason {
+            None => plan.keep_items = plan.keep_items.saturating_add(1),
+            Some(counter) => {
+                *counter = counter.saturating_add(1);
+                plan.expire_items = plan.expire_items.saturating_add(1);
+                match item.kind {
+                    RecentKind::App => {
+                        plan.expire_apps = plan.expire_apps.saturating_add(1);
+                    }
+                    RecentKind::Document => {
+                        plan.expire_documents = plan.expire_documents.saturating_add(1);
+                    }
+                    RecentKind::Folder => {
+                        plan.expire_folders = plan.expire_folders.saturating_add(1);
+                    }
+                }
+                if plan.expire_ids.len() < MAX_RETENTION_EXPIRE_IDS {
+                    if let Some(id) = clean_id(&item.id) {
+                        plan.expire_ids.push(id);
+                    }
+                } else {
+                    plan.truncated = true;
+                }
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod grid_page_retention_tests {
+    use super::*;
+
+    #[test]
+    fn grid_page_places_cells_and_clamps_page() {
+        let mut pins = StartPins::new();
+        for i in 0..20 {
+            pins.pin(&format!("app{i}"), &format!("App {i}")).unwrap();
+        }
+        pins.group("app0", "app1").unwrap();
+        // 18 top-level apps + 1 folder = 19 cells; Balanced
+        // shows 18, so page 0 is full and page 1 has one.
+        let page0 = plan_start_grid_page(&pins, 0, 0);
+        assert_eq!(
+            (page0.total_cells, page0.app_cells, page0.folder_cells),
+            (19, 18, 1)
+        );
+        assert_eq!((page0.page_count, page0.cells.len()), (2, 18));
+        assert!(page0.has_next && !page0.has_previous);
+        assert_eq!(page0.cells[0].row, 0);
+        assert_eq!(page0.cells[GRID_COLUMNS].row, 1);
+        let folder = page0.cells.iter().find(|c| c.is_folder).unwrap();
+        assert_eq!(folder.app_count, 2);
+        // A stale page request clamps to the last page.
+        let last = plan_start_grid_page(&pins, usize::MAX, 0);
+        assert_eq!((last.page, last.cells.len()), (1, 1));
+        assert!(last.has_previous && !last.has_next);
+        assert_eq!(last.cells[0].index, 18);
+        // Explicit page size clamps to the cap.
+        let wide = plan_start_grid_page(&pins, 0, usize::MAX);
+        assert_eq!(wide.cells_per_page, MAX_START_GRID_PAGE_CELLS);
+        assert_eq!(wide.page_count, 1);
+        // Empty grid: no pages, no panic.
+        let empty = plan_start_grid_page(&StartPins::new(), 3, 0);
+        assert_eq!((empty.page_count, empty.page, empty.total_cells), (0, 0, 0));
+        assert!(empty.summary().contains("0/0"));
+    }
+
+    #[test]
+    fn grid_page_forged_order_is_bounded_and_counted() {
+        let mut pins = StartPins::new();
+        pins.pin("real", "Real").unwrap();
+        // Forge an order far past the store maxima, with a
+        // duplicate and unresolvable entries mixed in.
+        pins.order = (0..5_000).map(|i| format!("ghost{i}")).collect();
+        pins.order[0] = "real".into();
+        pins.order[1] = "real".into();
+        pins.order[2] = "folder:nope".into();
+        let plan = plan_start_grid_page(&pins, 0, 0);
+        assert_eq!(plan.total_cells, 1);
+        assert_eq!(plan.unresolved_cells, MAX_START_PINS + MAX_FOLDERS - 1);
+        assert_eq!(plan.omitted_cells, 5_000 - (MAX_START_PINS + MAX_FOLDERS));
+        assert!(plan.truncated);
+    }
+
+    #[test]
+    fn retention_expires_by_reason_and_keeps_future() {
+        let now = 10_000_000i64;
+        let mut rec = Recommended::new();
+        rec.record_open("fresh", "Fresh", RecentKind::App, now - 60);
+        rec.record_open("stale-doc", "Old", RecentKind::Document, now - 90_000);
+        rec.record_open("blocked-app", "B", RecentKind::App, now - 60);
+        rec.block("blocked-app");
+        rec.record_open("dismissed-dir", "D", RecentKind::Folder, now - 60);
+        rec.dismiss("dismissed-dir");
+        rec.record_open("skewed", "S", RecentKind::App, now + 3_600);
+        let plan = plan_recommended_retention(&rec, now, 86_400);
+        assert_eq!((plan.scanned_items, plan.keep_items), (5, 2));
+        assert_eq!(plan.expire_items, 3);
+        assert_eq!(
+            (
+                plan.expire_blocked,
+                plan.expire_dismissed,
+                plan.expire_aged,
+                plan.expire_duplicate
+            ),
+            (1, 1, 1, 0)
+        );
+        assert_eq!(
+            (plan.expire_apps, plan.expire_documents, plan.expire_folders),
+            (1, 1, 1)
+        );
+        assert_eq!(plan.future_dated_items, 1);
+        assert_eq!(plan.oldest_age_secs, Some(90_000));
+        assert_eq!(plan.expire_ids.len(), 3);
+        assert!(!plan.expire_ids.iter().any(|id| id == "fresh"));
+        assert!(plan.summary().contains("expire 3 of 5"));
+        // A huge age request clamps; nothing ages out.
+        let keep_all = plan_recommended_retention(&rec, now, i64::MAX);
+        assert_eq!(keep_all.expire_aged, 0);
+    }
+
+    #[test]
+    fn retention_forged_store_caps_and_never_echoes_labels() {
+        let marker = format!("label-{}", "m".repeat(40));
+        let mut rec = Recommended::new();
+        rec.items = (0..MAX_RECENTS + 50)
+            .map(|i| RecentItem {
+                // Every other row repeats the first id.
+                id: if i % 2 == 0 {
+                    "same".into()
+                } else {
+                    format!("item{i}")
+                },
+                label: marker.clone(),
+                kind: RecentKind::App,
+                last_opened_unix: 0,
+                opens: 1,
+            })
+            .collect();
+        let plan = plan_recommended_retention(&rec, 1_000, 10);
+        assert_eq!(plan.scanned_items, MAX_RECENTS);
+        assert_eq!(plan.omitted_items, 50);
+        assert!(plan.expire_duplicate > 0);
+        assert!(plan.expire_ids.len() <= MAX_RETENTION_EXPIRE_IDS);
+        assert!(plan.truncated);
+        assert!(!format!("{plan:?}").contains(&marker));
+        assert!(!plan.summary().contains(&marker));
+    }
+}
