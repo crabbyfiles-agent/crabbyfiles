@@ -416,6 +416,262 @@ pub fn legacy_decision(decision: &FamilyLaunchDecision) -> FamilyDecision {
     }
 }
 
+/// Most day samples one rollup folds in; extra input is
+/// reported through `truncated`, never silently dropped.
+pub const MAX_USAGE_ROLLUP_DAYS: usize = 512;
+
+/// Rollup of `(used_mins, limit_mins)` day samples, for
+/// panel/log surfaces that need totals without child
+/// names or dates. Pure and additive: it reads no state
+/// file and records nothing. A `None` limit is an
+/// unlimited day; a zero limit is a fully blocked day.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FamilyUsageRollupDigest {
+    pub considered: u32,
+    pub truncated: bool,
+    pub total_used_mins: u64,
+    pub max_used_mins: u32,
+    pub zero_use_days: u32,
+    pub unlimited_days: u32,
+    /// Limited days at or over their limit.
+    pub at_or_over_limit_days: u32,
+    /// Limited days below the limit but at/above 90% of
+    /// it (integer comparison, no float rounding).
+    pub near_limit_days: u32,
+    /// Mean used minutes over considered days, floored;
+    /// 0 when nothing was considered.
+    pub mean_used_mins: u64,
+}
+
+/// Fold day samples into a [`FamilyUsageRollupDigest`].
+/// At most [`MAX_USAGE_ROLLUP_DAYS`] are considered and
+/// totals saturate instead of wrapping.
+pub fn family_usage_rollup_digest(days: &[(u32, Option<u32>)]) -> FamilyUsageRollupDigest {
+    let mut digest = FamilyUsageRollupDigest {
+        truncated: days.len() > MAX_USAGE_ROLLUP_DAYS,
+        ..Default::default()
+    };
+    for &(used, limit) in days.iter().take(MAX_USAGE_ROLLUP_DAYS) {
+        digest.considered = digest.considered.saturating_add(1);
+        digest.total_used_mins = digest.total_used_mins.saturating_add(u64::from(used));
+        digest.max_used_mins = digest.max_used_mins.max(used);
+        if used == 0 {
+            digest.zero_use_days = digest.zero_use_days.saturating_add(1);
+        }
+        match limit {
+            None => {
+                digest.unlimited_days = digest.unlimited_days.saturating_add(1);
+            }
+            Some(limit) if used >= limit => {
+                digest.at_or_over_limit_days = digest.at_or_over_limit_days.saturating_add(1);
+            }
+            Some(limit) => {
+                // used/limit >= 9/10, cross-multiplied in
+                // u128 so huge counts cannot overflow.
+                if u128::from(used) * 10 >= u128::from(limit) * 9 {
+                    digest.near_limit_days = digest.near_limit_days.saturating_add(1);
+                }
+            }
+        }
+    }
+    if digest.considered > 0 {
+        digest.mean_used_mins = digest.total_used_mins / u64::from(digest.considered);
+    }
+    digest
+}
+
+/// How close one day's usage sits to its limit, for a
+/// surface that shows proximity without naming a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyUsageProximityBand {
+    Unlimited,
+    /// Under half the limit used.
+    Comfortable,
+    /// Half to under 90% used.
+    Approaching,
+    /// 90% to under 100% used.
+    NearLimit,
+    /// At or over the limit (including a zero limit).
+    Exhausted,
+}
+
+/// Planned proximity of `used_mins` to `limit_mins`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FamilyUsageProximityPlan {
+    pub band: FamilyUsageProximityBand,
+    /// Minutes left before the limit; `None` when
+    /// unlimited, saturating at 0 once exhausted.
+    pub remaining_mins: Option<u32>,
+    /// Used share of the limit in basis points
+    /// (0..=10_000, capped); `None` when unlimited.
+    pub used_basis_points: Option<u32>,
+}
+
+/// Plan limit proximity for one day. Pure integer math:
+/// the basis-point share is computed in `u128` and capped,
+/// so hostile counts cannot overflow or panic.
+pub fn family_usage_proximity_plan(
+    used_mins: u32,
+    limit_mins: Option<u32>,
+) -> FamilyUsageProximityPlan {
+    let Some(limit) = limit_mins else {
+        return FamilyUsageProximityPlan {
+            band: FamilyUsageProximityBand::Unlimited,
+            remaining_mins: None,
+            used_basis_points: None,
+        };
+    };
+    let basis_points = if limit == 0 {
+        10_000
+    } else {
+        ((u128::from(used_mins) * 10_000) / u128::from(limit)).min(10_000) as u32
+    };
+    let band = if used_mins >= limit {
+        FamilyUsageProximityBand::Exhausted
+    } else if basis_points >= 9_000 {
+        FamilyUsageProximityBand::NearLimit
+    } else if basis_points >= 5_000 {
+        FamilyUsageProximityBand::Approaching
+    } else {
+        FamilyUsageProximityBand::Comfortable
+    };
+    FamilyUsageProximityPlan {
+        band,
+        remaining_mins: Some(limit.saturating_sub(used_mins)),
+        used_basis_points: Some(basis_points),
+    }
+}
+
+/// Retention outcome counts for entry ages, mirroring the
+/// prune `record_usage` applies, without touching state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FamilyUsageRetentionPlan {
+    pub considered: u32,
+    pub truncated: bool,
+    /// Entries inside the retention window, kept.
+    pub kept: u32,
+    /// Entries at/past the window, pruned on record.
+    pub pruned: u32,
+    /// Future-dated entries (negative age), kept as-is.
+    pub future_dated: u32,
+    /// Oldest age considered, when any entry was.
+    pub oldest_age_days: Option<i64>,
+}
+
+/// Plan retention for `ages_days` (recorded date minus
+/// entry date, per entry): an entry is pruned when its
+/// age reaches [`RETENTION_DAYS`], exactly as recording
+/// prunes. At most [`MAX_USAGE_ROLLUP_DAYS`] ages are
+/// considered; extreme ages saturate the counts only.
+pub fn family_usage_retention_plan(ages_days: &[i64]) -> FamilyUsageRetentionPlan {
+    let mut plan = FamilyUsageRetentionPlan {
+        truncated: ages_days.len() > MAX_USAGE_ROLLUP_DAYS,
+        ..Default::default()
+    };
+    for &age in ages_days.iter().take(MAX_USAGE_ROLLUP_DAYS) {
+        plan.considered = plan.considered.saturating_add(1);
+        plan.oldest_age_days = Some(plan.oldest_age_days.map_or(age, |m| m.max(age)));
+        if age < 0 {
+            plan.future_dated = plan.future_dated.saturating_add(1);
+            plan.kept = plan.kept.saturating_add(1);
+        } else if age >= RETENTION_DAYS {
+            plan.pruned = plan.pruned.saturating_add(1);
+        } else {
+            plan.kept = plan.kept.saturating_add(1);
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod family_scope_tests {
+    use super::*;
+
+    #[test]
+    fn rollup_empty_and_mixed_days() {
+        let empty = family_usage_rollup_digest(&[]);
+        assert_eq!(empty.considered, 0);
+        assert_eq!(empty.mean_used_mins, 0);
+        let digest = family_usage_rollup_digest(&[
+            (0, Some(60)),
+            (54, Some(60)),
+            (60, Some(60)),
+            (90, Some(60)),
+            (30, None),
+            (10, Some(0)),
+        ]);
+        assert_eq!(digest.considered, 6);
+        assert_eq!(digest.total_used_mins, 244);
+        assert_eq!(digest.max_used_mins, 90);
+        assert_eq!(digest.zero_use_days, 1);
+        assert_eq!(digest.unlimited_days, 1);
+        assert_eq!(digest.at_or_over_limit_days, 3);
+        assert_eq!(digest.near_limit_days, 1);
+        assert_eq!(digest.mean_used_mins, 40);
+    }
+
+    #[test]
+    fn rollup_caps_input_and_saturates_totals() {
+        let many = vec![(u32::MAX, Some(u32::MAX)); MAX_USAGE_ROLLUP_DAYS + 5];
+        let digest = family_usage_rollup_digest(&many);
+        assert!(digest.truncated);
+        assert_eq!(digest.considered as usize, MAX_USAGE_ROLLUP_DAYS);
+        assert_eq!(
+            digest.total_used_mins,
+            u64::from(u32::MAX) * MAX_USAGE_ROLLUP_DAYS as u64
+        );
+        assert_eq!(digest.at_or_over_limit_days as usize, MAX_USAGE_ROLLUP_DAYS);
+    }
+
+    #[test]
+    fn proximity_bands_and_remaining() {
+        let unlimited = family_usage_proximity_plan(500, None);
+        assert_eq!(unlimited.band, FamilyUsageProximityBand::Unlimited);
+        assert_eq!(unlimited.remaining_mins, None);
+        assert_eq!(unlimited.used_basis_points, None);
+        let comfortable = family_usage_proximity_plan(10, Some(60));
+        assert_eq!(comfortable.band, FamilyUsageProximityBand::Comfortable);
+        assert_eq!(comfortable.remaining_mins, Some(50));
+        let approaching = family_usage_proximity_plan(30, Some(60));
+        assert_eq!(approaching.band, FamilyUsageProximityBand::Approaching);
+        assert_eq!(approaching.used_basis_points, Some(5_000));
+        let near = family_usage_proximity_plan(54, Some(60));
+        assert_eq!(near.band, FamilyUsageProximityBand::NearLimit);
+        let exhausted = family_usage_proximity_plan(61, Some(60));
+        assert_eq!(exhausted.band, FamilyUsageProximityBand::Exhausted);
+        assert_eq!(exhausted.remaining_mins, Some(0));
+        assert_eq!(exhausted.used_basis_points, Some(10_000));
+    }
+
+    #[test]
+    fn proximity_handles_zero_limit_and_huge_counts() {
+        let zero = family_usage_proximity_plan(0, Some(0));
+        assert_eq!(zero.band, FamilyUsageProximityBand::Exhausted);
+        assert_eq!(zero.used_basis_points, Some(10_000));
+        let huge = family_usage_proximity_plan(u32::MAX, Some(1));
+        assert_eq!(huge.used_basis_points, Some(10_000));
+        let tiny_share = family_usage_proximity_plan(1, Some(u32::MAX));
+        assert_eq!(tiny_share.band, FamilyUsageProximityBand::Comfortable);
+        assert_eq!(tiny_share.used_basis_points, Some(0));
+    }
+
+    #[test]
+    fn retention_plan_matches_prune_boundary() {
+        let empty = family_usage_retention_plan(&[]);
+        assert_eq!(empty.oldest_age_days, None);
+        let plan = family_usage_retention_plan(&[-3, 0, RETENTION_DAYS - 1, RETENTION_DAYS, 400]);
+        assert_eq!(plan.considered, 5);
+        assert_eq!(plan.future_dated, 1);
+        assert_eq!(plan.kept, 3);
+        assert_eq!(plan.pruned, 2);
+        assert_eq!(plan.oldest_age_days, Some(400));
+        let many = vec![i64::MAX; MAX_USAGE_ROLLUP_DAYS + 1];
+        let capped = family_usage_retention_plan(&many);
+        assert!(capped.truncated);
+        assert_eq!(capped.pruned as usize, MAX_USAGE_ROLLUP_DAYS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
