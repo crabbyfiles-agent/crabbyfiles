@@ -159,8 +159,10 @@ fn has_state_backend(module: &str) -> bool {
 }
 
 /// Where backend files live. Injectable so tests never touch
-/// the real config home.
-#[derive(Clone, Debug)]
+/// the real config home. `Debug` is hand-written below: roots
+/// are caller/environment supplied, so they are bounded and
+/// credential-redacted before they reach a log or error row.
+#[derive(Clone)]
 pub struct BackendRoots {
     /// `<settings file dir>/applets` — per-module state files.
     pub state_dir: PathBuf,
@@ -179,8 +181,15 @@ pub fn default_roots() -> BackendRoots {
     // external syncs would land relative to the process cwd.
     let config_home = std::env::var("XDG_CONFIG_HOME")
         .ok()
+        .filter(|p| {
+            p.len() <= 4096
+                && !p.chars().any(is_invisible)
+                && Path::new(p).is_absolute()
+                && !Path::new(p)
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        })
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| settings::home_dir().join(".config"));
     BackendRoots {
         state_dir,
@@ -189,6 +198,180 @@ pub fn default_roots() -> BackendRoots {
 }
 
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+const MAX_STATE_LINES: usize = 65_536;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_COMPONENTS: usize = 128;
+/// Generic atomic-write ceiling. State/consumer files are far
+/// smaller (state is capped at 1 MiB above); this only stops a
+/// hostile caller turning the shared writer into an unbounded
+/// disk sink while leaving index/bundle writers ample room.
+const MAX_WRITE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SYNC_OVERRIDES: usize = 1024;
+const MAX_SYNC_OVERRIDE_BYTES: usize = 512 * 1024;
+const MAX_OVERRIDE_KEY_BYTES: usize = 512;
+const MAX_OVERRIDE_VALUE_BYTES: usize = 64 * 1024;
+
+/// Control or default-ignorable/format character: invisible
+/// material that can spoof an identity, label, or config key
+/// (zero-width, bidi, variation selectors, tag characters,
+/// noncharacters, soft hyphen, and kin — the canonical set).
+fn is_invisible(c: char) -> bool {
+    c.is_control() || foundation::text::is_format_char(c)
+}
+
+/// Fold a config/model key for *detection* of alternate
+/// spellings: format characters dropped, fullwidth folded to
+/// ASCII, case folded, and every separator/punctuation dropped
+/// (`require-password`, `require_password`, `require.password`
+/// and an invisible-joined spelling are one key). A folded
+/// spelling is never honoured as the key itself — it is
+/// refused, so it can neither grant nor silently drop a
+/// restriction the exact spelling would have applied.
+fn fold_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len().min(256));
+    for c in key.chars() {
+        if foundation::text::is_format_char(c) {
+            continue;
+        }
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c),
+            _ => c,
+        };
+        for lower in c.to_lowercase() {
+            if lower.is_alphanumeric() {
+                out.push(lower);
+            }
+        }
+        if out.len() > 512 {
+            break;
+        }
+    }
+    out
+}
+
+/// Bounded, injection-safe echo for errors/notes/Debug: at
+/// most `max_chars` chars, control/format characters replaced,
+/// and a credential-shaped prefix redacted whole. Benign text
+/// within the bound stands byte-for-byte exact.
+fn safe_text(s: &str, max_chars: usize) -> String {
+    // Judge only material that could reach the sink (plus a
+    // tail so a credential assignment crossing the cap is
+    // still judged whole), never an unbounded hostile string.
+    let prefix: String = s.chars().take(max_chars + 128).collect();
+    // Credential *structure* (assignment, scheme, PEM, URL
+    // userinfo), not a bare identity word: a benign path like
+    // `/home/user/.config` or prose about a user stands exact,
+    // while `token=...`, `Bearer ...`, and `user:pass@host`
+    // redact whole.
+    let folded_prefix = fold_key(&prefix);
+    let structured = prefix.contains('=')
+        || prefix.contains(':')
+        || prefix.contains("-----")
+        || folded_prefix.contains("bearer")
+        || folded_prefix.contains("basicauth");
+    if structured && foundation::text::credential_shaped(&prefix) {
+        return "[redacted]".to_string();
+    }
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i == max_chars {
+            out.push('…');
+            return out;
+        }
+        out.push(if is_invisible(c) { '\u{fffd}' } else { c });
+    }
+    out
+}
+
+fn safe_echo(s: impl AsRef<str>) -> String {
+    safe_text(s.as_ref(), 128)
+}
+
+fn safe_path_echo(path: &Path) -> String {
+    safe_text(&path.to_string_lossy(), 128)
+}
+
+/// Echo a value judged in its key's context: `password=…`
+/// redacts even when the bare value looks innocuous, while a
+/// benign neighbour (`secretary=…`, a boolean `passwords=on`)
+/// stands exact.
+fn safe_value(key: &str, value: &str) -> String {
+    if matches!(value, "true" | "false" | "on" | "off") {
+        return safe_echo(value);
+    }
+    // Strong credential stems as a key segment (glued tails
+    // included: `token123`, `passwords`), with ordinary
+    // derived words exempt. A bare identity segment
+    // (`user.PLAIN=hello`) is benign and stands exact.
+    const STEMS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "secret",
+        "credential",
+        "auth",
+        "apikey",
+        "privatekey",
+        "session",
+        "cookie",
+        "bearer",
+        "otp",
+        "pin",
+        "salt",
+    ];
+    const BENIGN: &[&str] = &[
+        "secretary",
+        "tokenizer",
+        "passwordless",
+        "author",
+        "authentication",
+        "authority",
+        "authentic",
+        "sessional",
+        "pinterest",
+    ];
+    let credential_key = key
+        .split(|c: char| !c.is_alphanumeric())
+        .map(fold_key)
+        .any(|segment| {
+            !BENIGN.contains(&segment.as_str())
+                && STEMS.iter().any(|stem| segment.starts_with(stem))
+        });
+    let probe: String = format!("{key}={value}").chars().take(384).collect();
+    if credential_key || (value.contains(['=', ':']) && foundation::text::credential_shaped(&probe))
+    {
+        return "[redacted]".to_string();
+    }
+    safe_echo(value)
+}
+
+/// Bounded rendering of a parser/validator error list:
+/// first four, each bounded/redacted, never a flood.
+fn bounded_errors<T: std::fmt::Debug>(errors: &[T]) -> String {
+    errors
+        .iter()
+        .take(4)
+        .map(|e| safe_text(&format!("{e:?}"), 256))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn validate_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().len() > MAX_PATH_BYTES || path.components().count() > MAX_PATH_COMPONENTS {
+        return Err(format!("{:?} is too long; refusing", safe_path_echo(path)));
+    }
+    Ok(())
+}
+
+impl std::fmt::Debug for BackendRoots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendRoots")
+            .field("state_dir", &safe_path_echo(&self.state_dir))
+            .field("config_home", &safe_path_echo(&self.config_home))
+            .finish()
+    }
+}
 
 // ------------------------------------------------------------ guarded IO
 
@@ -197,6 +380,7 @@ const MAX_STATE_BYTES: u64 = 1024 * 1024;
 /// writes out of the config tree. Missing components are fine
 /// (created later, then re-checked by the caller path).
 fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
+    validate_path(dir)?;
     let mut cur = PathBuf::new();
     for comp in dir.components() {
         // A `..` component resolves through whatever precedes
@@ -205,32 +389,24 @@ fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
         if comp == std::path::Component::ParentDir {
             return Err(format!(
                 "{:?} contains a parent-directory component; refusing",
-                crate::core::bounded_path_echo(&dir)
+                safe_path_echo(&dir)
             ));
         }
         cur.push(comp.as_os_str());
         match std::fs::symlink_metadata(&cur) {
             Ok(md) => {
                 if md.file_type().is_symlink() {
-                    return Err(format!(
-                        "{:?} is a symlink; refusing",
-                        crate::core::bounded_path_echo(&cur)
-                    ));
+                    return Err(format!("{:?} is a symlink; refusing", safe_path_echo(&cur)));
                 }
                 if !md.is_dir() {
                     return Err(format!(
                         "{:?} is not a directory; refusing",
-                        crate::core::bounded_path_echo(&cur)
+                        safe_path_echo(&cur)
                     ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "could not stat {:?}: {e}",
-                    crate::core::bounded_path_echo(&cur)
-                ))
-            }
+            Err(e) => return Err(format!("could not stat {:?}: {e}", safe_path_echo(&cur))),
         }
     }
     Ok(())
@@ -240,6 +416,7 @@ fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
 /// is refused, never opened-and-blocked-on or followed.
 pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String> {
     use std::io::Read;
+    validate_path(path)?;
     // A symlinked parent component redirects the read just
     // as surely as a symlinked final component.
     if let Some(parent) = path.parent() {
@@ -252,57 +429,40 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
             if md.file_type().is_symlink() {
                 return Err(format!(
                     "{:?} is a symlink; refusing to read it",
-                    crate::core::bounded_path_echo(&path)
+                    safe_path_echo(&path)
                 ));
             }
             if !md.is_file() {
                 return Err(format!(
                     "{:?} is not a regular file; refusing",
-                    crate::core::bounded_path_echo(&path)
+                    safe_path_echo(&path)
                 ));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "could not stat {:?}: {e}",
-                crate::core::bounded_path_echo(&path)
-            ))
-        }
+        Err(e) => return Err(format!("could not stat {:?}: {e}", safe_path_echo(&path))),
     }
     // Shared no-follow non-blocking regular-only open: even
     // if the path was swapped for a symlink or fifo after
     // the stat above, the open refuses the link and cannot
     // block. The stat keeps the steady-state wording; a
     // swapped-in non-regular file reads "could not open".
-    let mut f = crate::core::open_regular_nonblocking(path, false).map_err(|e| {
-        format!(
-            "could not open {:?}: {e}",
-            crate::core::bounded_path_echo(&path)
-        )
-    })?;
+    let mut f = crate::core::open_regular_nonblocking(path, false)
+        .map_err(|e| format!("could not open {:?}: {e}", safe_path_echo(&path)))?;
     let mut buf = Vec::new();
     f.by_ref()
         .take(MAX_STATE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| {
-            format!(
-                "could not read {:?}: {e}",
-                crate::core::bounded_path_echo(&path)
-            )
-        })?;
+        .map_err(|e| format!("could not read {:?}: {e}", safe_path_echo(&path)))?;
     if buf.len() as u64 > MAX_STATE_BYTES {
         return Err(format!(
             "{:?} exceeds {MAX_STATE_BYTES} bytes; refusing whole",
-            crate::core::bounded_path_echo(&path)
+            safe_path_echo(&path)
         ));
     }
-    String::from_utf8(buf).map(Some).map_err(|_| {
-        format!(
-            "{:?} is not valid UTF-8; refusing",
-            crate::core::bounded_path_echo(&path)
-        )
-    })
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| format!("{:?} is not valid UTF-8; refusing", safe_path_echo(&path)))
 }
 
 /// Atomic owner-only write: parent components must be plain
@@ -310,26 +470,36 @@ pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String
 /// file is `create_new` 0600 beside the target, then renamed.
 pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
+    validate_path(path)?;
+    if text.len() > MAX_WRITE_BYTES {
+        return Err(format!(
+            "refusing to write {} bytes to {:?} (max {MAX_WRITE_BYTES})",
+            text.len(),
+            safe_path_echo(path)
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(format!(
+            "{:?} has no file name; refusing",
+            safe_path_echo(path)
+        ));
+    }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     refuse_symlinked_components(dir)?;
-    std::fs::create_dir_all(dir).map_err(|e| {
-        format!(
-            "could not create {:?}: {e}",
-            crate::core::bounded_path_echo(&dir)
-        )
-    })?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("could not create {:?}: {e}", safe_path_echo(&dir)))?;
     refuse_symlinked_components(dir)?;
     if let Ok(md) = std::fs::symlink_metadata(path) {
         if md.file_type().is_symlink() {
             return Err(format!(
                 "{:?} is a symlink; refusing to write through it",
-                crate::core::bounded_path_echo(&path)
+                safe_path_echo(&path)
             ));
         }
         if !md.is_file() {
             return Err(format!(
                 "{:?} is not a regular file; refusing",
-                crate::core::bounded_path_echo(&path)
+                safe_path_echo(&path)
             ));
         }
     }
@@ -354,12 +524,7 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
                 last_err = Some(e);
                 continue;
             }
-            Err(e) => {
-                return Err(format!(
-                    "could not write {:?}: {e}",
-                    crate::core::bounded_path_echo(&tmp)
-                ))
-            }
+            Err(e) => return Err(format!("could not write {:?}: {e}", safe_path_echo(&tmp))),
         };
         let write_result = (|| -> std::io::Result<()> {
             // Pin 0600 after open as well: mode() is masked
@@ -375,10 +540,7 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
         })();
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "could not write {:?}: {e}",
-                crate::core::bounded_path_echo(&tmp)
-            ));
+            return Err(format!("could not write {:?}: {e}", safe_path_echo(&tmp)));
         }
         drop(f);
         return match std::fs::rename(&tmp, path) {
@@ -397,14 +559,14 @@ pub fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
                 let _ = std::fs::remove_file(&tmp);
                 Err(format!(
                     "could not rename onto {:?}: {e}",
-                    crate::core::bounded_path_echo(&path)
+                    safe_path_echo(&path)
                 ))
             }
         };
     }
     Err(format!(
         "could not create a temp file beside {:?}: {}",
-        crate::core::bounded_path_echo(&path),
+        safe_path_echo(&path),
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
 }
@@ -417,17 +579,24 @@ fn temp_path(dir: &Path, path: &Path) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    dir.join(format!(
-        ".{}.tmp-{}-{nonce}-{n}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ))
+    // Bounded temp name: a hostile/long target file name must
+    // not make the temp component exceed filesystem limits.
+    let base: String = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !is_invisible(*c) && *c != '/')
+        .take(64)
+        .collect();
+    dir.join(format!(".{base}.tmp-{}-{nonce}-{n}", std::process::id()))
 }
 
 /// Guarded removal for stale generated files (scheduler units,
 /// empty fontconfig conf): only a plain regular file is removed;
 /// a symlink or anything else is left alone and reported.
 pub(crate) fn remove_regular(path: &Path) -> Result<bool, String> {
+    validate_path(path)?;
     // Refuse through a symlinked parent: the file that
     // would be removed is the victim at the end of the
     // link, not a generated file of ours. A missing parent
@@ -438,23 +607,15 @@ pub(crate) fn remove_regular(path: &Path) -> Result<bool, String> {
         }
     }
     match std::fs::symlink_metadata(path) {
-        Ok(md) if md.is_file() && !md.file_type().is_symlink() => {
-            std::fs::remove_file(path).map(|()| true).map_err(|e| {
-                format!(
-                    "could not remove {:?}: {e}",
-                    crate::core::bounded_path_echo(&path)
-                )
-            })
-        }
+        Ok(md) if md.is_file() && !md.file_type().is_symlink() => std::fs::remove_file(path)
+            .map(|()| true)
+            .map_err(|e| format!("could not remove {:?}: {e}", safe_path_echo(&path))),
         Ok(_) => Err(format!(
             "{:?} is not a plain regular file; leaving it alone",
-            crate::core::bounded_path_echo(&path)
+            safe_path_echo(&path)
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!(
-            "could not stat {:?}: {e}",
-            crate::core::bounded_path_echo(&path)
-        )),
+        Err(e) => Err(format!("could not stat {:?}: {e}", safe_path_echo(&path))),
     }
 }
 
@@ -631,7 +792,50 @@ fn default_text(module: &str) -> Option<String> {
 /// Parse through the module's own parser and re-serialize:
 /// the canonical text the backend persists. Returns the
 /// canonical text plus how many input lines the parser dropped.
+///
+/// The wrapper owns the aggregate budgets and the serializer
+/// invariant every module parser is held to: input and output
+/// are bounded (bytes and lines), parser errors are bounded/
+/// redacted before they reach a sink, and the canonical text
+/// must reparse cleanly to itself — a serializer that emits a
+/// line its own parser drops, or that is not a fixed point
+/// (value-to-line injection, escaping drift), is refused
+/// whole instead of persisted.
 fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
+    if text.len() as u64 > MAX_STATE_BYTES
+        || text.bytes().filter(|b| *b == b'\n').count() > MAX_STATE_LINES
+    {
+        return Err(format!(
+            "{:?} state text exceeds the backend budget; refusing whole",
+            safe_echo(module)
+        ));
+    }
+    let (canonical, skipped) =
+        canonical_text_inner(module, text).map_err(|e| safe_text(&e, 512))?;
+    if canonical.len() as u64 > MAX_STATE_BYTES
+        || canonical.bytes().filter(|b| *b == b'\n').count() > MAX_STATE_LINES
+    {
+        return Err(format!(
+            "{:?} canonical state exceeds the backend budget; refusing whole",
+            safe_echo(module)
+        ));
+    }
+    let (again, again_skipped) = canonical_text_inner(module, &canonical).map_err(|_| {
+        format!(
+            "{:?} canonical state does not reparse; refusing",
+            safe_echo(module)
+        )
+    })?;
+    if again_skipped > 0 || again != canonical {
+        return Err(format!(
+            "{:?} canonical state is not a stable reparse fixed point; refusing",
+            safe_echo(module)
+        ));
+    }
+    Ok((canonical, skipped))
+}
+
+fn canonical_text_inner(module: &str, text: &str) -> Result<(String, usize), String> {
     macro_rules! plain {
         ($t:ty) => {{
             // Counted parse: oversize is corrupt (Err), and
@@ -643,7 +847,8 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
     }
     macro_rules! counted {
         ($t:ty) => {{
-            let (s, skipped) = <$t>::from_text(text).map_err(|e| format!("{e:?}"))?;
+            let (s, skipped) =
+                <$t>::from_text(text).map_err(|e| safe_text(&format!("{e:?}"), 512))?;
             (s.to_text(), skipped)
         }};
     }
@@ -668,10 +873,10 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         // errors refuse (bounds never silently clamp on write).
         "sound" => {
             let s = settings_sound::SoundSettings::from_config_text(text)
-                .map_err(|errs| format!("sound state refused: {errs:?}"))?;
+                .map_err(|errs| format!("sound state refused: {}", bounded_errors(&errs)))?;
             let errors = s.validate(&[]);
             if !errors.is_empty() {
-                return Err(format!("sound state refused: {errors:?}"));
+                return Err(format!("sound state refused: {}", bounded_errors(&errors)));
             }
             (s.to_config_text(), 0)
         }
@@ -711,15 +916,18 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
             // duplicate identity, a garbage row beside a valid
             // one, or a non-boolean timer `enabled` field is
             // refused instead of silently dropped/overwritten.
-            let mut canonical_rows: Vec<&str> = canonical
-                .lines()
-                .filter(|l| {
-                    matches!(
-                        l.split_once('=').map(|(k, _)| k.trim()),
-                        Some("wake_timer" | "app_policy")
-                    )
-                })
-                .collect();
+            // Multiset as counts: consuming rows by Vec
+            // search/remove was quadratic in row count.
+            let mut canonical_rows: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for l in canonical.lines().filter(|l| {
+                matches!(
+                    l.split_once('=').map(|(k, _)| k.trim()),
+                    Some("wake_timer" | "app_policy")
+                )
+            }) {
+                *canonical_rows.entry(l).or_insert(0) += 1;
+            }
             // Canonical scalar values, for the verbatim check
             // below (proof28).
             let canonical_scalars: std::collections::BTreeMap<&str, &str> = canonical
@@ -738,7 +946,7 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 let Some((key, value)) = line.split_once('=') else {
                     return Err(format!(
                         "power state refused: malformed line {line:?}",
-                        line = crate::core::bounded_echo(&line)
+                        line = safe_echo(&line)
                     ));
                 };
                 // Repeated wake_timer / app_policy rows are in
@@ -747,20 +955,20 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 if !known.contains(key) {
                     return Err(format!(
                         "power state refused: unknown key {key:?}",
-                        key = crate::core::bounded_echo(key)
+                        key = safe_echo(key)
                     ));
                 }
                 if matches!(key, "wake_timer" | "app_policy") {
                     let row = format!("{key}={value}");
-                    match canonical_rows.iter().position(|r| *r == row) {
-                        Some(i) => {
-                            canonical_rows.remove(i);
+                    match canonical_rows.get_mut(row.as_str()) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
                         }
-                        None => {
+                        _ => {
                             return Err(format!(
                                 "power state refused: unrecognised {key:?} row {value:?}",
-                                value = crate::core::bounded_echo(value),
-                                key = crate::core::bounded_echo(&key)
+                                value = safe_value(key, value),
+                                key = safe_echo(&key)
                             ));
                         }
                     }
@@ -769,14 +977,14 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 if !seen_scalars.insert(key) {
                     return Err(format!(
                         "power state refused: duplicate key {key:?}",
-                        key = crate::core::bounded_echo(key)
+                        key = safe_echo(key)
                     ));
                 }
                 if bool_keys.contains(key) && !matches!(value, "true" | "false") {
                     return Err(format!(
                         "power state refused: {key:?} is not a boolean: {value:?}",
-                        value = crate::core::bounded_echo(value),
-                        key = crate::core::bounded_echo(&key)
+                        value = safe_value(key, value),
+                        key = safe_echo(&key)
                     ));
                 }
                 // Every scalar must survive verbatim (proof28):
@@ -789,8 +997,8 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 if canonical_scalars.get(key) != Some(&value) {
                     return Err(format!(
                         "power state refused: {key:?}={value:?} does not survive canonicalisation",
-                        value = crate::core::bounded_echo(value),
-                        key = crate::core::bounded_echo(&key)
+                        value = safe_value(key, value),
+                        key = safe_echo(&key)
                     ));
                 }
             }
@@ -799,27 +1007,35 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                     .validate()
                     .into_iter()
                     .filter(|i| i.severity == settings_power::IssueSeverity::Error)
-                    .map(|i| format!("{}: {}", i.field, i.message))
+                    .take(4)
+                    .map(|i| safe_text(&format!("{}: {}", i.field, i.message), 256))
                     .collect();
                 return Err(format!("power state refused: {}", errors.join("; ")));
             }
             (canonical, 0)
         }
         "notifications" => {
-            let s = settings_notifications::NotificationsSettings::from_config_text(text)
-                .map_err(|errs| format!("notifications state refused: {errs:?}"))?;
+            let s = settings_notifications::NotificationsSettings::from_config_text(text).map_err(
+                |errs| format!("notifications state refused: {}", bounded_errors(&errs)),
+            )?;
             let errors = s.validate();
             if !errors.is_empty() {
-                return Err(format!("notifications state refused: {errors:?}"));
+                return Err(format!(
+                    "notifications state refused: {}",
+                    bounded_errors(&errors)
+                ));
             }
             (s.to_config_text(), 0)
         }
         "devices" => {
             let s = settings_devices::DevicesConfig::parse_checked(text)
-                .map_err(|errs| format!("devices state refused: {errs:?}"))?;
+                .map_err(|errs| format!("devices state refused: {}", bounded_errors(&errs)))?;
             let report = s.validate();
             if !report.is_valid() {
-                return Err(format!("devices state refused: {:?}", report.errors));
+                return Err(format!(
+                    "devices state refused: {}",
+                    bounded_errors(&report.errors)
+                ));
             }
             (s.to_text(), 0)
         }
@@ -1141,14 +1357,24 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         _ => {
             return Err(format!(
                 "{module:?} has no applet backend",
-                module = crate::core::bounded_echo(&module)
+                module = safe_echo(&module)
             ))
         }
     })
 }
 
+/// State file for a known backend module. An unknown module
+/// name is never joined into the path: `../../etc/passwd` or an
+/// invisible-spelled name resolves to a fixed sentinel inside
+/// the state dir, so this accessor cannot be used as a path
+/// traversal primitive by a caller that forgot the
+/// `has_backend`/`has_state_backend` gate.
 pub fn state_file(roots: &BackendRoots, module: &str) -> PathBuf {
-    roots.state_dir.join(format!("{module}.txt"))
+    if has_state_backend(module) {
+        roots.state_dir.join(format!("{module}.txt"))
+    } else {
+        roots.state_dir.join("__invalid_module__.txt")
+    }
 }
 
 /// Tri-state backend state load. The distinction matters:
@@ -1160,7 +1386,7 @@ pub fn state_file(roots: &BackendRoots, module: &str) -> PathBuf {
 /// unrestricted" and a damaged `policy.txt` became
 /// "unconfigured, agent access allowed" — gates must match
 /// on this type and fail closed on `Corrupt`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum StateLoad {
     Missing,
     Present {
@@ -1174,12 +1400,41 @@ pub enum StateLoad {
     Corrupt(String),
 }
 
+/// Hand-written: canonical state can carry credential-shaped
+/// values (env tokens) and up to 1 MiB of text, so `Debug`
+/// shows a bounded, per-line-redacted prefix only.
+impl std::fmt::Debug for StateLoad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateLoad::Missing => f.write_str("Missing"),
+            StateLoad::Present { canonical, skipped } => {
+                let mut lines: Vec<String> = canonical
+                    .lines()
+                    .take(32)
+                    .map(|l| safe_text(l, 256))
+                    .collect();
+                if canonical.lines().count() > 32 {
+                    lines.push("…".to_string());
+                }
+                f.debug_struct("Present")
+                    .field("canonical", &lines.join("\n"))
+                    .field("skipped", skipped)
+                    .finish()
+            }
+            StateLoad::Corrupt(reason) => f
+                .debug_tuple("Corrupt")
+                .field(&safe_text(reason, 512))
+                .finish(),
+        }
+    }
+}
+
 /// Covers applet and whole-surface state backends alike
 /// (`has_state_backend`); registry sync stays applet-only
 /// via its own `has_backend` gate.
 pub fn load_state(roots: &BackendRoots, module: &str) -> StateLoad {
     if !has_state_backend(module) {
-        return StateLoad::Corrupt(format!("{module} has no applet backend"));
+        return StateLoad::Corrupt(format!("{:?} has no applet backend", safe_echo(module)));
     }
     match read_bounded_regular(&state_file(roots, module)) {
         Ok(None) => StateLoad::Missing,
@@ -1202,6 +1457,27 @@ pub fn load_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
     }
 }
 
+/// Preflight the external-consumer directories this module
+/// syncs to, before the state file is written: a symlinked
+/// consumer dir must refuse the whole transition, not leave
+/// new state persisted under a failure report.
+fn preflight_external(roots: &BackendRoots, module: &str) -> Result<(), String> {
+    let dirs: &[&[&str]] = match module {
+        "advanced" => &[&["environment.d"]],
+        "fonts" => &[&["fontconfig", "conf.d"]],
+        "scheduler" => &[&["systemd", "user"]],
+        _ => &[],
+    };
+    for parts in dirs {
+        let mut dir = roots.config_home.clone();
+        for part in *parts {
+            dir.push(part);
+        }
+        refuse_symlinked_components(&dir)?;
+    }
+    Ok(())
+}
+
 /// Persist a whole module state text through the same guarded
 /// path as `sync_module`: canonicalize through the module
 /// parser (corrupt input refuses, never overwrites), atomic
@@ -1216,8 +1492,32 @@ pub fn write_state_text(
     if !has_state_backend(module) {
         return Err(format!(
             "{module:?} has no applet backend",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         ));
+    }
+    // Existing corrupt/partially-corrupt state is preserved,
+    // matching sync_module/clear_module_keys: a whole-text
+    // write built from defaults must not launder a damaged
+    // restrictive state file into a clean permissive one.
+    // Recovery is the explicit reset_module_state.
+    match load_state(roots, module) {
+        StateLoad::Missing => {}
+        StateLoad::Present { skipped: 0, .. } => {}
+        StateLoad::Present { skipped, .. } => {
+            return Err(format!(
+                "{module:?} backend state is partially corrupt ({skipped} dropped line(s)); \
+                 refusing to overwrite it — reset the module state explicitly to recover",
+                module = safe_echo(module)
+            ));
+        }
+        StateLoad::Corrupt(reason) => {
+            return Err(format!(
+                "{module:?} backend state is corrupt ({}); refusing to overwrite it — \
+                 reset the module state explicitly to recover",
+                safe_text(&reason, 512),
+                module = safe_echo(module)
+            ));
+        }
     }
     let (canonical, skipped) = canonical_text(module, text)?;
     // Partially-dropped input refuses before writing
@@ -1227,7 +1527,7 @@ pub fn write_state_text(
     if skipped > 0 {
         return Err(format!(
             "{module:?} state text has {skipped} dropped line(s); refusing to overwrite",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         ));
     }
     let mut report = SyncReport {
@@ -1237,6 +1537,7 @@ pub fn write_state_text(
         skipped_lines: skipped,
         ..Default::default()
     };
+    preflight_external(roots, module)?;
     write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
     match module {
         "advanced" => sync_env(roots, &canonical, &mut report)?,
@@ -1245,25 +1546,41 @@ pub fn write_state_text(
         "color" => report
             .notes
             .push("color assignments persist in backend state; colord is not driven".into()),
-        _ => crate::settings_applet_consumers::sync_consumers(
-            roots,
-            module,
-            &canonical,
-            &mut report,
-        )?,
+        _ => {
+            crate::settings_applet_consumers::sync_consumers(roots, module, &canonical, &mut report)
+                .map_err(|e| safe_text(&e, 512))?
+        }
     }
     Ok(report)
 }
 
 /// Scalar `key=value` pairs from the canonical backend state,
-/// for the registry row overlay.
+/// for the registry row overlay. Bounded in count, and a
+/// credential-shaped value (an env token, a stored password)
+/// is redacted: the overlay is a render sink, and no row
+/// needs the secret itself to show its state. Boolean/number
+/// values under credential-named rows (`sync.passwords=on`)
+/// stand exact.
 pub fn state_scalars(roots: &BackendRoots, module: &str) -> Vec<(String, String)> {
     let Some(text) = load_state_text(roots, module) else {
         return Vec::new();
     };
     text.lines()
         .filter_map(|line| line.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+        .take(8192)
+        .map(|(k, v)| {
+            let key = k.trim();
+            let value = if matches!(v, "true" | "false" | "on" | "off") || v.parse::<f64>().is_ok()
+            {
+                v.to_string()
+            } else {
+                safe_value(key, v)
+                    .eq("[redacted]")
+                    .then(|| "[redacted]".to_string())
+                    .unwrap_or_else(|| v.to_string())
+            };
+            (key.to_string(), value)
+        })
         .collect()
 }
 
@@ -1273,10 +1590,12 @@ pub fn state_scalars(roots: &BackendRoots, module: &str) -> Vec<(String, String)
 /// sanctioned way past a corrupt state file — sync itself
 /// refuses to overwrite one.
 pub fn reset_module_state(roots: &BackendRoots, module: &str) -> Result<bool, String> {
-    if !has_backend(module) {
+    // Applet and whole-surface state alike: this is the
+    // explicit recovery path past a corrupt file for both.
+    if !has_state_backend(module) {
         return Err(format!(
             "{module:?} has no applet backend",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         ));
     }
     remove_regular(&state_file(roots, module))
@@ -1284,7 +1603,7 @@ pub fn reset_module_state(roots: &BackendRoots, module: &str) -> Result<bool, St
 
 // ------------------------------------------------------------ sync
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct SyncReport {
     pub state_file: PathBuf,
     /// External-consumer files actually written/removed.
@@ -1299,17 +1618,56 @@ pub struct SyncReport {
     pub skipped_lines: usize,
 }
 
+/// Hand-written: external paths and notes are consumer/
+/// caller supplied, so `Debug` is bounded and redacted.
+impl std::fmt::Debug for SyncReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut external: Vec<String> = self
+            .external
+            .iter()
+            .take(16)
+            .map(|p| safe_path_echo(p))
+            .collect();
+        if self.external.len() > 16 {
+            external.push(format!("… {} more", self.external.len() - 16));
+        }
+        let mut notes: Vec<String> = self
+            .notes
+            .iter()
+            .take(16)
+            .map(|n| safe_text(n, 256))
+            .collect();
+        if self.notes.len() > 16 {
+            notes.push(format!("… {} more", self.notes.len() - 16));
+        }
+        f.debug_struct("SyncReport")
+            .field("state_file", &safe_path_echo(&self.state_file))
+            .field("external", &external)
+            .field("notes", &notes)
+            .field("merged", &self.merged)
+            .field("unmerged", &self.unmerged)
+            .field("skipped_lines", &self.skipped_lines)
+            .finish()
+    }
+}
+
 impl SyncReport {
-    /// Honest one-line suffix for the apply status.
+    /// Honest one-line suffix for the apply status. Bounded:
+    /// a consumer that reports thousands of files/notes, or a
+    /// note carrying controls or a credential, cannot flood
+    /// or inject into the status row; the remainder is counted.
     pub fn suffix(&self) -> String {
         let mut s = format!(
             "backend state applied to {:?}",
-            crate::core::bounded_path_echo(&self.state_file)
+            safe_path_echo(&self.state_file)
         );
-        for p in &self.external {
+        for p in self.external.iter().take(16) {
+            s.push_str(&format!("; synced {:?}", safe_path_echo(p)));
+        }
+        if self.external.len() > 16 {
             s.push_str(&format!(
-                "; synced {:?}",
-                crate::core::bounded_path_echo(&p)
+                "; … {} more synced file(s)",
+                self.external.len() - 16
             ));
         }
         if self.unmerged > 0 {
@@ -1318,8 +1676,11 @@ impl SyncReport {
                 self.unmerged
             ));
         }
-        for n in &self.notes {
-            s.push_str(&format!("; {n}"));
+        for n in self.notes.iter().take(16) {
+            s.push_str(&format!("; {}", safe_text(n, 256)));
+        }
+        if self.notes.len() > 16 {
+            s.push_str(&format!("; … {} more note(s)", self.notes.len() - 16));
         }
         s
     }
@@ -1335,12 +1696,25 @@ impl SyncReport {
 ///   never overwritten: sync fails and the file is preserved
 ///   byte-for-byte. Recovery is the explicit
 ///   [`reset_module_state`], then sync from defaults.
-/// * Override keys are deduped (last wins, duplicates noted).
-/// * Keys/values carrying control characters are refused as
-///   unmerged — CR/tab/etc. could forge extra state lines.
-///   The one documented allowance is tab inside a *value*
-///   (env/config values legitimately contain tabs and their
-///   parsers escape them); keys allow no controls at all.
+/// * The override set is aggregate-bounded (count and total
+///   bytes) before any per-key work, and every scan is indexed
+///   so a flood stays linear.
+/// * Duplicate keys carrying the same value dedupe (noted);
+///   duplicates carrying conflicting values refuse the whole
+///   sync in either order — last-wins would let the second
+///   spelling grant what the first restricted, and the
+///   registry/config paths that feed this function cannot
+///   legitimately produce duplicates.
+/// * A folded spelling (case, separator, fullwidth, or
+///   invisible-joined) of a known model key refuses the whole
+///   sync: honoured, it would grant under a spelling review
+///   cannot see; ignored, it would silently drop a restriction.
+/// * Keys carrying control/format characters or padding, and
+///   values carrying controls, are refused as unmerged —
+///   CR/tab/etc. could forge extra state lines. The one
+///   documented allowance is tab inside a *value* (env/config
+///   values legitimately contain tabs and their parsers escape
+///   them); keys allow no invisible material at all.
 /// * `merged` counts only overrides whose value survives
 ///   canonicalization (see `override_survives`), not merely
 ///   keys that happen to exist in the canonical text.
@@ -1352,14 +1726,33 @@ pub fn sync_module(
     if !has_backend(module) {
         return Err(format!(
             "{module:?} has no applet backend",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         ));
+    }
+    if overrides.len() > MAX_SYNC_OVERRIDES {
+        return Err(format!(
+            "{module:?} sync has over {MAX_SYNC_OVERRIDES} overrides; refusing whole",
+            module = safe_echo(module)
+        ));
+    }
+    let mut total_bytes = 0usize;
+    for (key, value) in overrides {
+        total_bytes = total_bytes
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .filter(|n| *n <= MAX_SYNC_OVERRIDE_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "{module:?} sync overrides exceed {MAX_SYNC_OVERRIDE_BYTES} bytes; refusing whole",
+                    module = safe_echo(module)
+                )
+            })?;
     }
     let base = match load_state(roots, module) {
         StateLoad::Missing => default_text(module).ok_or_else(|| {
             format!(
                 "{module:?} has no applet backend",
-                module = crate::core::bounded_echo(&module)
+                module = safe_echo(&module)
             )
         })?,
         StateLoad::Present {
@@ -1368,63 +1761,137 @@ pub fn sync_module(
         } => canonical,
         StateLoad::Present { skipped, .. } => {
             return Err(format!(
-                "{module:?} backend state is partially corrupt ({skipped} line(s) the parser                  drops); refusing to overwrite it — reset the module state explicitly to recover", module = crate::core::bounded_echo(&module)));
+                "{module:?} backend state is partially corrupt ({skipped} line(s) the parser drops); refusing to overwrite it — reset the module state explicitly to recover",
+                module = safe_echo(&module)
+            ));
         }
         StateLoad::Corrupt(reason) => {
             return Err(format!(
-                "{module:?} backend state is corrupt ({reason}); refusing to overwrite it —                  reset the module state explicitly to recover", module = crate::core::bounded_echo(&module)));
+                "{module:?} backend state is corrupt ({}); refusing to overwrite it — reset the module state explicitly to recover",
+                safe_text(&reason, 512),
+                module = safe_echo(&module)
+            ));
         }
     };
-    // Dedupe override keys, last occurrence wins.
+    // Known scalar model keys (default + current base), for
+    // folded-spelling detection. Dynamic identity keys that
+    // legitimately differ by case (env `user.FOO` vs
+    // `user.foo`) are not lowercase scalar keys and are exempt.
+    let mut known_folded: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for text in [default_text(module).unwrap_or_default(), base.clone()] {
+        for line in text.lines() {
+            if let Some((k, _)) = line.split_once('=') {
+                let k = k.trim();
+                if !k.is_empty()
+                    && k.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
+                    })
+                {
+                    known_folded
+                        .entry(fold_key(k))
+                        .or_insert_with(|| k.to_string());
+                }
+            }
+        }
+    }
+    // Dedupe override keys (indexed, linear). Same value:
+    // noted and ignored. Conflicting values: refuse whole.
     let mut deduped: Vec<(String, String)> = Vec::new();
+    let mut dedupe_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let mut duplicates = 0usize;
     for (key, value) in overrides {
-        if let Some(slot) = deduped.iter_mut().find(|(k, _)| k == key) {
-            slot.1 = value.clone();
-            duplicates += 1;
-        } else {
-            deduped.push((key.clone(), value.clone()));
+        if let Some(known) = known_folded.get(&fold_key(key)) {
+            if known != key {
+                return Err(format!(
+                    "{module:?} override key {key:?} is a folded spelling of {known:?}; refusing whole sync",
+                    key = safe_echo(key),
+                    known = safe_echo(known),
+                    module = safe_echo(module)
+                ));
+            }
+        }
+        match dedupe_index.get(key) {
+            Some(&i) => {
+                if deduped[i].1 != *value {
+                    return Err(format!(
+                        "{module:?} override key {key:?} carries conflicting duplicate values; refusing whole sync",
+                        key = safe_echo(key),
+                        module = safe_echo(module)
+                    ));
+                }
+                duplicates += 1;
+            }
+            None => {
+                dedupe_index.insert(key.clone(), deduped.len());
+                deduped.push((key.clone(), value.clone()));
+            }
         }
     }
     let base_lines: Vec<String> = base.lines().map(str::to_string).collect();
     let mut lines = base_lines.clone();
+    // First line index per trimmed key, extended on append:
+    // the old per-override rescan was overrides x lines.
+    let mut line_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((k, _)) = line.split_once('=') {
+            line_index.entry(k.trim().to_string()).or_insert(i);
+        }
+    }
     // (key, translated value) for overrides actually applied
     // to the merged text; refused ones never enter it.
     let mut applied: Vec<(String, String)> = Vec::new();
     for (key, value) in &deduped {
         if key.is_empty()
+            || key.len() > MAX_OVERRIDE_KEY_BYTES
+            || value.len() > MAX_OVERRIDE_VALUE_BYTES
             || key.contains('=')
-            || key.chars().any(|c| c.is_control())
+            || key.trim() != key
+            || key.chars().any(is_invisible)
             || value.chars().any(|c| c.is_control() && c != '\t')
         {
             continue;
         }
-        let pos = lines
-            .iter()
-            .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()));
+        let pos = line_index.get(key.as_str()).copied();
         let existing = pos.map(|i| lines[i].clone());
         let translated = translate_override(key, value, existing.as_deref());
         match pos {
             Some(i) => lines[i] = format!("{key}={translated}"),
-            None => lines.push(format!("{key}={translated}")),
+            None => {
+                line_index.insert(key.clone(), lines.len());
+                lines.push(format!("{key}={translated}"));
+            }
         }
         applied.push((key.clone(), translated));
     }
     let (mut canonical, mut skipped) = canonical_text(module, &lines.join("\n"))?;
-    // Probes canonicalize per override; bound that work
-    // for pathological override sets (exact-match counting
-    // still applies beyond the cap).
-    let allow_probes = applied.len() <= 256;
+    // Probes canonicalize per override; bound the aggregate
+    // probe work by base size (exact-match counting still
+    // applies beyond the probe budget).
+    let max_probes = (4 * 1024 * 1024 / base.len().max(1024)).min(256);
+    // First canonical value per key, built once: scanning
+    // the canonical text per override was overrides x bytes.
+    let mut canonical_values: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for line in canonical.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            canonical_values
+                .entry(k.trim().to_string())
+                .or_insert_with(|| v.to_string());
+        }
+    }
     let surviving: Vec<bool> = applied
         .iter()
-        .map(|(key, translated)| {
+        .enumerate()
+        .map(|(i, (key, translated))| {
             override_survives(
                 module,
                 &base_lines,
-                &canonical,
+                &canonical_values,
                 key,
                 translated,
-                allow_probes,
+                i < max_probes,
             )
         })
         .collect();
@@ -1435,16 +1902,23 @@ pub fn sync_module(
         // existing backend value to the model default on its
         // way through the merge.
         let mut rebuilt = base_lines.clone();
+        let mut rebuilt_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (i, line) in rebuilt.iter().enumerate() {
+            if let Some((k, _)) = line.split_once('=') {
+                rebuilt_index.entry(k.trim().to_string()).or_insert(i);
+            }
+        }
         for ((key, translated), ok) in applied.iter().zip(&surviving) {
             if !ok {
                 continue;
             }
-            match rebuilt
-                .iter()
-                .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
-            {
+            match rebuilt_index.get(key.as_str()).copied() {
                 Some(i) => rebuilt[i] = format!("{key}={translated}"),
-                None => rebuilt.push(format!("{key}={translated}")),
+                None => {
+                    rebuilt_index.insert(key.clone(), rebuilt.len());
+                    rebuilt.push(format!("{key}={translated}"));
+                }
             }
         }
         let (rebuilt_canonical, rebuilt_skipped) = canonical_text(module, &rebuilt.join("\n"))?;
@@ -1464,8 +1938,9 @@ pub fn sync_module(
             .notes
             .push(format!("{duplicates} duplicate override key(s) ignored"));
     }
+    preflight_external(roots, module)?;
     write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
-    dispatch_external(roots, module, &canonical, &mut report)?;
+    dispatch_external(roots, module, &canonical, &mut report).map_err(|e| safe_text(&e, 512))?;
     Ok(report)
 }
 
@@ -1489,7 +1964,8 @@ fn dispatch_external(
                 .push("color assignments persist in backend state; colord is not driven".into());
             Ok(())
         }
-        _ => crate::settings_applet_consumers::sync_consumers(roots, module, canonical, report),
+        _ => crate::settings_applet_consumers::sync_consumers(roots, module, canonical, report)
+            .map_err(|e| safe_text(&e, 512)),
     }
 }
 
@@ -1516,13 +1992,34 @@ pub fn clear_module_keys(
     if !has_backend(module) {
         return Err(format!(
             "{module:?} has no applet backend",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         ));
+    }
+    if keys.len() > MAX_SYNC_OVERRIDES
+        || keys.iter().map(|k| k.len()).sum::<usize>() > MAX_SYNC_OVERRIDE_BYTES
+    {
+        return Err(format!(
+            "{module:?} clear key set exceeds the backend budget; refusing whole",
+            module = safe_echo(module)
+        ));
+    }
+    for key in keys {
+        if key.is_empty()
+            || key.len() > MAX_OVERRIDE_KEY_BYTES
+            || key.trim() != key
+            || key.chars().any(is_invisible)
+        {
+            return Err(format!(
+                "{module:?} clear key {key:?} is malformed; refusing whole",
+                key = safe_echo(key),
+                module = safe_echo(module)
+            ));
+        }
     }
     let default = default_text(module).ok_or_else(|| {
         format!(
             "{module:?} has no applet backend",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         )
     })?;
     let base = match load_state(roots, module) {
@@ -1535,29 +2032,68 @@ pub fn clear_module_keys(
             return Err(format!(
                 "{module:?} backend state is partially corrupt ({skipped} line(s) the parser \
                  drops); refusing to overwrite it — reset the module state explicitly to recover",
-                module = crate::core::bounded_echo(&module)
+                module = safe_echo(&module)
             ));
         }
         StateLoad::Corrupt(reason) => {
             return Err(format!(
-                "{module:?} backend state is corrupt ({reason}); refusing to overwrite it — \
+                "{module:?} backend state is corrupt ({}); refusing to overwrite it — \
                  reset the module state explicitly to recover",
-                module = crate::core::bounded_echo(&module)
+                safe_text(&reason, 512),
+                module = safe_echo(&module)
             ));
         }
     };
-    let default_lines: Vec<&str> = default.lines().collect();
+    // A folded spelling of a known scalar key must not clear
+    // (grant) under an unseen spelling, nor silently leave a
+    // restriction the caller believed cleared.
+    {
+        let mut known_folded: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for text in [&default, &base] {
+            for line in text.lines() {
+                if let Some((k, _)) = line.split_once('=') {
+                    let k = k.trim();
+                    if !k.is_empty()
+                        && k.chars().all(|c| {
+                            c.is_ascii_lowercase()
+                                || c.is_ascii_digit()
+                                || matches!(c, '_' | '.' | '-')
+                        })
+                    {
+                        known_folded
+                            .entry(fold_key(k))
+                            .or_insert_with(|| k.to_string());
+                    }
+                }
+            }
+        }
+        for key in keys {
+            if let Some(known) = known_folded.get(&fold_key(key)) {
+                if known != key {
+                    return Err(format!(
+                        "{module:?} clear key {key:?} is a folded spelling of {known:?}; refusing whole",
+                        key = safe_echo(key),
+                        known = safe_echo(known),
+                        module = safe_echo(module)
+                    ));
+                }
+            }
+        }
+    }
+    let clear_set: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let default_by_key: std::collections::HashMap<&str, &str> = default
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| (k.trim(), l)))
+        .collect();
     let mut reverted = 0usize;
     let mut lines: Vec<String> = Vec::new();
     for line in base.lines() {
         let key = line.split_once('=').map(|(k, _)| k.trim());
         match key {
-            Some(k) if keys.iter().any(|c| c == k) => {
+            Some(k) if clear_set.contains(k) => {
                 reverted += 1;
-                if let Some(d) = default_lines
-                    .iter()
-                    .find(|l| l.split_once('=').map(|(dk, _)| dk.trim()) == Some(k))
-                {
+                if let Some(d) = default_by_key.get(k) {
                     lines.push((*d).to_string());
                 }
             }
@@ -1568,13 +2104,14 @@ pub fn clear_module_keys(
     if skipped > 0 {
         return Err(format!(
             "{module:?} resync after clear dropped {skipped} line(s); state left unchanged",
-            module = crate::core::bounded_echo(&module)
+            module = safe_echo(&module)
         ));
     }
     let mut report = SyncReport {
         state_file: state_file(roots, module),
         ..Default::default()
     };
+    preflight_external(roots, module)?;
     write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
     dispatch_external(roots, module, &canonical, &mut report)?;
     report.notes.push(format!(
@@ -1633,32 +2170,48 @@ pub fn applet_host_outcome(
             a.leg_refused(
                 "host executor",
                 &format!(
-                    "{module} backend state is corrupt ({reason}); not applying it to the host"
+                    "{module} backend state is corrupt ({}); not applying it to the host",
+                    safe_text(&reason, 512)
                 ),
             );
             return Some(a.finish("Applet host"));
         }
     };
+    // Reparse strictly for the executor: a parse failure or a
+    // dropped line refuses the outcome. The lenient
+    // `from_text(...).unwrap_or_default()` shape would apply
+    // model defaults to the host — a grant the stored state
+    // never made — if canonical text and parser ever drift.
+    let refused = |what: &str| {
+        let mut a = crate::settings_backends::HostApply::new();
+        a.leg_refused(
+            "host executor",
+            &format!("{module} backend state {what}; not applying it to the host"),
+        );
+        a.finish("Applet host")
+    };
     Some(match module {
-        "advanced" => settings_env::apply_env_host_with(
-            runner,
-            os,
-            &settings_env::EnvSettings::from_text(&canonical),
-        ),
+        "advanced" => match settings_env::EnvSettings::from_text_counted(&canonical) {
+            Ok((settings, 0)) => settings_env::apply_env_host_with(runner, os, &settings),
+            Ok((_, skipped)) => refused(&format!("drops {skipped} line(s) on reparse")),
+            Err(_) => refused("does not reparse"),
+        },
         "explorer_options" => {
-            let (settings, _) = settings_explorer_options::ExplorerSettings::from_text(&canonical)
-                .unwrap_or_default();
-            settings_explorer_options::apply_explorer_options_host_with(
-                runner,
-                os,
-                &settings.options,
-            )
+            match settings_explorer_options::ExplorerSettings::from_text(&canonical) {
+                Ok((settings, 0)) => settings_explorer_options::apply_explorer_options_host_with(
+                    runner,
+                    os,
+                    &settings.options,
+                ),
+                Ok((_, skipped)) => refused(&format!("drops {skipped} line(s) on reparse")),
+                Err(_) => refused("does not reparse"),
+            }
         }
-        "speech" => {
-            let (settings, _) =
-                settings_speech::SpeechSettings::from_text(&canonical).unwrap_or_default();
-            settings_speech::apply_speech_host_with(runner, os, &settings)
-        }
+        "speech" => match settings_speech::SpeechSettings::from_text(&canonical) {
+            Ok((settings, 0)) => settings_speech::apply_speech_host_with(runner, os, &settings),
+            Ok((_, skipped)) => refused(&format!("drops {skipped} line(s) on reparse")),
+            Err(_) => refused("does not reparse"),
+        },
         _ => return None,
     })
 }
@@ -1795,49 +2348,126 @@ pub fn non_applet_host_outcome(
 
 fn refused_outcome(module: &str, reason: &str) -> crate::settings_backends::HostOutcome {
     let mut a = crate::settings_backends::HostApply::new();
-    a.leg_refused("host executor", reason);
-    a.finish(&format!("{module} host"))
+    a.leg_refused("host executor", &safe_text(reason, 512));
+    a.finish(&format!("{} host", safe_echo(module)))
 }
 
 fn corrupt(module: &str, key: &str, value: &str, what: &str) -> String {
     format!(
-        "{module} override {key}={value:?} is not {what}; \
+        "{} override {}={value:?} is not {what}; \
          refusing to apply the page to the host",
-        value = crate::core::bounded_echo(&value)
+        safe_echo(module),
+        safe_echo(key),
+        value = safe_value(key, value)
     )
+}
+
+/// Fetch a top-level config value by its exact key, even when
+/// the key itself contains dots/backslashes (quoted-key
+/// segments): `Config::get` splits on unescaped dots.
+fn cfg_top<'a>(cfg: &'a foundation::Config, key: &str) -> Option<&'a foundation::ConfigValue> {
+    let escaped = key.replace('\\', "\\\\").replace('.', "\\.");
+    cfg.get(&escaped)
 }
 
 /// Persisted `ext.<module>.*` overrides as (native id, stored
 /// value), bounded and shape-checked. Overrides are stored
 /// as strings by the registry write path; anything else in
 /// the tree is hand-edited corruption and fails closed.
+///
+/// Folded spellings are judged, not ignored: a folded
+/// `ext`/`module` segment carrying this module, a key segment
+/// with invisible/padding/dot material, and folded-duplicate
+/// native keys carrying conflicting values all refuse the
+/// page — in either order, so a restrictive spelling can
+/// never be silently dropped while a permissive exact twin
+/// applies. Aggregate node/key/value budgets bound the walk
+/// itself, not just the leaves it keeps.
 struct StoredOverrides(Vec<(String, String)>);
 
 impl StoredOverrides {
     fn collect(cfg: &foundation::Config, module: &str) -> Result<Self, String> {
         const MAX_OVERRIDES: usize = 512;
         const MAX_VALUE_BYTES: usize = 1024;
+        const MAX_NODES: usize = 4096;
+        // Folded ext/module scan over the root table.
+        let top_keys = cfg.keys();
+        if top_keys.len() > MAX_NODES {
+            return Err(format!(
+                "{module:?} config root exceeds the scan budget; refusing",
+                module = safe_echo(module)
+            ));
+        }
+        for top in &top_keys {
+            if fold_key(top) != "ext" {
+                continue;
+            }
+            let Some(table) = cfg_top(cfg, top).and_then(foundation::ConfigValue::as_table) else {
+                if *top == "ext" {
+                    return Err(format!(
+                        "{module:?} overrides are not a table; refusing to apply the page to the host",
+                        module = safe_echo(module)
+                    ));
+                }
+                continue;
+            };
+            if table.len() > MAX_NODES {
+                return Err(format!(
+                    "{module:?} ext table exceeds the scan budget; refusing",
+                    module = safe_echo(module)
+                ));
+            }
+            for inner in table.keys() {
+                if fold_key(inner) == fold_key(module) && (*top != "ext" || inner != module) {
+                    return Err(format!(
+                        "{module:?} overrides also appear under a folded spelling ({top:?}.{inner:?}); refusing to apply the page to the host",
+                        top = safe_echo(top),
+                        inner = safe_echo(inner),
+                        module = safe_echo(module)
+                    ));
+                }
+            }
+        }
+        struct WalkState {
+            nodes: usize,
+            total_value_bytes: usize,
+            seen_folded: std::collections::HashMap<String, (String, String)>,
+        }
         fn walk(
             module: &str,
             table: &std::collections::BTreeMap<String, foundation::ConfigValue>,
             prefix: &str,
             depth: usize,
             out: &mut Vec<(String, String)>,
+            state: &mut WalkState,
         ) -> Result<(), String> {
             if depth > 8 {
                 return Err(format!(
                     "{module:?} overrides nest too deeply at {prefix:?}; refusing",
-                    module = crate::core::bounded_echo(&module),
-                    prefix = crate::core::bounded_echo(&prefix)
+                    module = safe_echo(&module),
+                    prefix = safe_echo(&prefix)
                 ));
             }
             for (k, v) in table {
-                if k.is_empty() || k.len() > 128 || k.chars().any(|c| c.is_control()) {
+                state.nodes += 1;
+                if state.nodes > MAX_NODES {
+                    return Err(format!(
+                        "{module:?} override tree exceeds the node budget; refusing",
+                        module = safe_echo(module)
+                    ));
+                }
+                if k.is_empty()
+                    || k.len() > 128
+                    || k.trim() != k
+                    || k.contains('.')
+                    || k.contains('=')
+                    || k.chars().any(is_invisible)
+                {
                     return Err(format!(
                         "{module:?} override key {prefix:?}{k:?} is malformed; refusing",
-                        module = crate::core::bounded_echo(&module),
-                        prefix = crate::core::bounded_echo(&prefix),
-                        k = crate::core::bounded_echo(&k)
+                        module = safe_echo(&module),
+                        prefix = safe_echo(&prefix),
+                        k = safe_echo(&k)
                     ));
                 }
                 let native = if prefix.is_empty() {
@@ -1845,33 +2475,68 @@ impl StoredOverrides {
                 } else {
                     format!("{prefix}.{k}")
                 };
+                if native.len() > 256 {
+                    return Err(format!(
+                        "{module:?} override key {native:?} is too long; refusing",
+                        module = safe_echo(module),
+                        native = safe_echo(&native)
+                    ));
+                }
                 match v {
                     foundation::ConfigValue::String(s) => {
-                        if out.len() >= MAX_OVERRIDES {
-                            return Err(format!(
-                                "{module:?} has over {MAX_OVERRIDES} overrides; refusing",
-                                module = crate::core::bounded_echo(&module)
-                            ));
-                        }
-                        if s.len() > MAX_VALUE_BYTES || s.chars().any(|c| c.is_control()) {
+                        if s.len() > MAX_VALUE_BYTES || s.chars().any(is_invisible) {
                             return Err(corrupt(
                                 module,
                                 &native,
                                 s,
-                                "a bounded control-free stored value",
+                                "a bounded invisible-free stored value",
+                            ));
+                        }
+                        state.total_value_bytes += s.len();
+                        if state.total_value_bytes > MAX_OVERRIDES * MAX_VALUE_BYTES {
+                            return Err(format!(
+                                "{module:?} override values exceed the aggregate budget; refusing",
+                                module = safe_echo(module)
+                            ));
+                        }
+                        // Folded duplicates: same value dedupes,
+                        // conflicting values refuse in either
+                        // order (never first/last-wins).
+                        match state.seen_folded.get(&fold_key(&native)) {
+                            Some((prev_key, prev_value)) => {
+                                if prev_value != s {
+                                    return Err(format!(
+                                        "{module:?} override {native:?} duplicates {prev_key:?} under a folded spelling; refusing to apply the page to the host",
+                                        native = safe_echo(&native),
+                                        prev_key = safe_echo(prev_key),
+                                        module = safe_echo(module)
+                                    ));
+                                }
+                                continue;
+                            }
+                            None => {
+                                state
+                                    .seen_folded
+                                    .insert(fold_key(&native), (native.clone(), s.clone()));
+                            }
+                        }
+                        if out.len() >= MAX_OVERRIDES {
+                            return Err(format!(
+                                "{module:?} has over {MAX_OVERRIDES} overrides; refusing",
+                                module = safe_echo(&module)
                             ));
                         }
                         out.push((native, s.clone()));
                     }
                     foundation::ConfigValue::Table(t) => {
-                        walk(module, t, &native, depth + 1, out)?;
+                        walk(module, t, &native, depth + 1, out, state)?;
                     }
                     _ => {
                         return Err(format!(
                             "{module:?} override {native:?} is not a stored string; \
                              refusing to apply the page to the host",
-                            module = crate::core::bounded_echo(&module),
-                            native = crate::core::bounded_echo(&native)
+                            module = safe_echo(&module),
+                            native = safe_echo(&native)
                         ));
                     }
                 }
@@ -1879,15 +2544,20 @@ impl StoredOverrides {
             Ok(())
         }
         let mut out = Vec::new();
+        let mut state = WalkState {
+            nodes: 0,
+            total_value_bytes: 0,
+            seen_folded: std::collections::HashMap::new(),
+        };
         if let Some(table) = cfg
             .get(&format!("ext.{module}"))
             .and_then(foundation::ConfigValue::as_table)
         {
-            walk(module, table, "", 0, &mut out)?;
+            walk(module, table, "", 0, &mut out, &mut state)?;
         } else if cfg.get(&format!("ext.{module}")).is_some() {
             return Err(format!(
                 "{module:?} overrides are not a table; refusing to apply the page to the host",
-                module = crate::core::bounded_echo(&module)
+                module = safe_echo(&module)
             ));
         }
         Ok(Self(out))
@@ -1898,6 +2568,32 @@ impl StoredOverrides {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Refuse when any stored override is a folded spelling
+    /// of a known key this page consumes: the exact-spelling
+    /// lookup would miss it, silently dropping a restriction
+    /// (or, if honoured, granting under an unseen spelling).
+    fn reject_folded_variants<'a>(
+        &self,
+        module: &str,
+        known: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let known_folded: std::collections::HashMap<String, &str> =
+            known.into_iter().map(|k| (fold_key(k), k)).collect();
+        for (key, _) in &self.0 {
+            if let Some(exact) = known_folded.get(&fold_key(key)) {
+                if *exact != key {
+                    return Err(format!(
+                        "{module:?} override {key:?} is a folded spelling of {exact:?}; refusing to apply the page to the host",
+                        key = safe_echo(key),
+                        exact = safe_echo(exact),
+                        module = safe_echo(module)
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn bool(&self, module: &str, key: &str) -> Result<Option<bool>, String> {
@@ -1930,11 +2626,102 @@ impl StoredOverrides {
     }
 }
 
-/// Core-owned boolean, when the core key is actually present
-/// (a present-but-wrong-typed core value reads as absent,
-/// matching `settings::Settings::from_config`).
-fn core_bool(cfg: &foundation::Config, key: &str) -> Option<bool> {
-    cfg.get_bool(key)
+/// Core-owned value lookup with folded-spelling judgement:
+/// a sibling key at any segment that folds to the consumed
+/// segment (case/separator/fullwidth/invisible variant)
+/// refuses, so a restrictive core value under an alternate
+/// spelling cannot be silently read as absent.
+fn core_lookup<'a>(
+    cfg: &'a foundation::Config,
+    key: &str,
+) -> Result<Option<&'a foundation::ConfigValue>, String> {
+    let segments: Vec<&str> = key.split('.').collect();
+    // Root pseudo-table from exact top-level keys.
+    let top_keys = cfg.keys();
+    if top_keys.len() > 4096 {
+        return Err("config root exceeds the scan budget; refusing".to_string());
+    }
+    let mut current: Option<&foundation::ConfigValue> = None;
+    for (depth, segment) in segments.iter().enumerate() {
+        let siblings: Vec<&str> = if depth == 0 {
+            top_keys.clone()
+        } else {
+            match current.and_then(foundation::ConfigValue::as_table) {
+                Some(table) => {
+                    if table.len() > 4096 {
+                        return Err("config table exceeds the scan budget; refusing".to_string());
+                    }
+                    table.keys().map(String::as_str).collect()
+                }
+                None => return Ok(None),
+            }
+        };
+        for sibling in &siblings {
+            if *sibling != *segment && fold_key(sibling) == fold_key(segment) {
+                return Err(format!(
+                    "core key {key:?} also appears under a folded spelling ({sibling:?}); refusing to apply the page to the host",
+                    key = safe_echo(key),
+                    sibling = safe_echo(sibling)
+                ));
+            }
+        }
+        current = if depth == 0 {
+            cfg_top(cfg, segment)
+        } else {
+            current
+                .and_then(foundation::ConfigValue::as_table)
+                .and_then(|table| table.get(*segment))
+        };
+        if current.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(current)
+}
+
+/// Core-owned boolean. A present-but-wrong-typed value is
+/// corruption and refuses the page: reading it as absent
+/// would let a restrictive `"true"`/`"off"` spelling fall
+/// through to a permissive ext/default value.
+fn core_bool(cfg: &foundation::Config, key: &str) -> Result<Option<bool>, String> {
+    match core_lookup(cfg, key)? {
+        None => Ok(None),
+        Some(foundation::ConfigValue::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!(
+            "core key {key:?} is not a boolean; refusing to apply the page to the host",
+            key = safe_echo(key)
+        )),
+    }
+}
+
+/// Core-owned integer in a validated range; wrong type or
+/// out-of-range refuses instead of silently keeping a default.
+fn core_int_range(
+    cfg: &foundation::Config,
+    key: &str,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<Option<i64>, String> {
+    match core_lookup(cfg, key)? {
+        None => Ok(None),
+        Some(foundation::ConfigValue::Integer(n)) if range.contains(n) => Ok(Some(*n)),
+        Some(_) => Err(format!(
+            "core key {key:?} is not an integer in range; refusing to apply the page to the host",
+            key = safe_echo(key)
+        )),
+    }
+}
+
+/// Core-owned string; wrong type refuses. The caller judges
+/// the value itself (choice membership, argv-token shape).
+fn core_string<'a>(cfg: &'a foundation::Config, key: &str) -> Result<Option<&'a str>, String> {
+    match core_lookup(cfg, key)? {
+        None => Ok(None),
+        Some(foundation::ConfigValue::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!(
+            "core key {key:?} is not a string; refusing to apply the page to the host",
+            key = safe_echo(key)
+        )),
+    }
 }
 
 // ------------------------------------------------------------ replay (rows + apply pages)
@@ -1972,6 +2759,14 @@ fn replay_overrides(
     overrides: &StoredOverrides,
     mut apply: impl FnMut(&str, ReplayAction),
 ) -> Result<(), String> {
+    if rows.len() > 4096 {
+        return Err(format!(
+            "{module:?} row set exceeds the replay budget; refusing",
+            module = safe_echo(module)
+        ));
+    }
+    // Folded spellings of row ids refuse before any apply.
+    overrides.reject_folded_variants(module, rows.iter().map(|(id, _)| id.as_str()))?;
     // Seen-set: rows are page-generated, but a page with many
     // dynamic rows made the Vec scan quadratic in row count.
     // First row per id still wins.
@@ -2006,6 +2801,14 @@ fn replay_overrides(
                 }
             }
             ReplayKind::Choice { options, selected } => {
+                if selected >= options.len() || options.len() > 256 {
+                    return Err(corrupt(
+                        module,
+                        &id,
+                        value,
+                        "a value for a well-formed choice row",
+                    ));
+                }
                 let Some(to) = options.iter().position(|o| o == value) else {
                     return Err(corrupt(module, &id, value, "one of the row's options"));
                 };
@@ -2056,14 +2859,37 @@ fn replay_overrides(
 /// on/off spellings translate to the text form's
 /// true/false. Unknown keys are ignored.
 fn text_overlay_known(
+    module: &str,
     default_text: &str,
     overrides: &StoredOverrides,
     extra_prefixes: &[&str],
-) -> String {
+) -> Result<String, String> {
+    // Folded spellings of known keys, and of the dynamic
+    // record prefixes, refuse instead of being ignored.
+    overrides.reject_folded_variants(
+        module,
+        default_text
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim())),
+    )?;
+    for (key, _) in &overrides.0 {
+        for prefix in extra_prefixes {
+            let head = prefix.trim_end_matches('.');
+            let key_head = key.split('.').next().unwrap_or(key);
+            if fold_key(key_head) == fold_key(head) && !key.starts_with(prefix) {
+                return Err(format!(
+                    "{module:?} override {key:?} is a folded spelling of a {prefix:?} record; refusing to apply the page to the host",
+                    key = safe_echo(key),
+                    prefix = safe_echo(prefix),
+                    module = safe_echo(module)
+                ));
+            }
+        }
+    }
     let mut lines: Vec<String> = default_text.lines().map(str::to_string).collect();
     if overrides.0.is_empty() {
         // Nothing will consult the index; do not build it.
-        return lines.join("\n");
+        return Ok(lines.join("\n"));
     }
     // First line index per trimmed key, built once and
     // extended on append (same shape as the registry
@@ -2106,16 +2932,44 @@ fn text_overlay_known(
             None => {}
         }
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 // ------------------------------------------------------------ per-page builders
+
+/// Judge a device/queue name before it reaches an executor
+/// argv: bounded, invisible-free, unpadded, and never
+/// option-shaped (leading `-`) or path/separator carrying.
+fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && !name.starts_with('-')
+        && !name.chars().any(|c| {
+            is_invisible(c) || matches!(c, '/' | '\\' | ';' | '|' | '&' | '$' | '`' | '"' | '\'')
+        })
+}
 
 fn build_accounts(
     cfg: &foundation::Config,
     o: &StoredOverrides,
 ) -> Result<settings_accounts::AccountsSettings, String> {
     let m = "accounts";
+    o.reject_folded_variants(
+        m,
+        [
+            "accounts.signin.require_on_wake",
+            "accounts.signin.auto_login",
+            "accounts.sync.theme",
+            "accounts.sync.wallpaper",
+            "accounts.sync.enabled",
+            "accounts.sync.passwords",
+            "accounts.agent.enabled",
+            "accounts.agent.audit",
+        ],
+    )?;
+    let core_require = core_bool(cfg, "accounts.require_password_on_wake")?;
+    let core_auto = core_bool(cfg, "accounts.auto_login")?;
     let mut s = settings_accounts::AccountsSettings::default();
     o.set_bool(
         m,
@@ -2140,12 +2994,12 @@ fn build_accounts(
     o.bool(m, "accounts.agent.enabled")?;
     o.bool(m, "accounts.agent.audit")?;
     if o.get("accounts.signin.require_on_wake").is_none() {
-        if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+        if let Some(v) = core_require {
             s.sign_in.require_signin_on_wake = v;
         }
     }
     if o.get("accounts.signin.auto_login").is_none() {
-        if let Some(v) = core_bool(cfg, "accounts.auto_login") {
+        if let Some(v) = core_auto {
             s.sign_in.auto_login = v;
         }
     }
@@ -2157,6 +3011,28 @@ fn build_devices(
     o: &StoredOverrides,
 ) -> Result<settings_devices::DevicesConfig, String> {
     let m = "devices";
+    {
+        let mut known: Vec<String> = [
+            "bluetooth.enabled",
+            "bluetooth.discoverable",
+            "autoplay.enabled",
+            "cameras.privacy_indicator",
+            "printers.let_system_manage",
+            "usb.notifications",
+            "pens.pressure",
+            "pens.left_handed",
+            "defaults.printer",
+        ]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+        known.extend(
+            settings_devices::AutoplayMedia::ALL
+                .iter()
+                .map(|media| format!("autoplay.{}", media.id())),
+        );
+        o.reject_folded_variants(m, known.iter().map(String::as_str))?;
+    }
     let mut s = settings_devices::DevicesConfig::default();
     o.set_bool(m, "bluetooth.enabled", &mut s.bluetooth_enabled)?;
     o.set_bool(m, "bluetooth.discoverable", &mut s.bluetooth_discoverable)?;
@@ -2190,24 +3066,33 @@ fn build_devices(
     // stored name is the best identifier available and the
     // executor validates it as a host token (a name that is
     // not a queue fails/refuses by name, never silently).
+    // Core printer id is judged even when an ext choice
+    // wins: a wrong-typed/folded core value must not hide.
+    let core_printer = core_string(cfg, "printers.default")?;
+    if let Some(id) = core_printer {
+        if !id.trim().is_empty() && !valid_device_name(id.trim()) {
+            return Err(corrupt(m, "printers.default", id, "a valid printer name"));
+        }
+    }
     match o.get("defaults.printer") {
         Some("First available") | None => {
-            if let Some(id) = cfg
-                .get_string("printers.default")
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
+            if let Some(id) = core_printer.map(str::trim).filter(|v| !v.is_empty()) {
                 s.default_printer_id = Some(id.to_string());
             }
         }
-        Some(name) => s.default_printer_id = Some(name.to_string()),
+        Some(name) => {
+            if !valid_device_name(name) {
+                return Err(corrupt(m, "defaults.printer", name, "a valid printer name"));
+            }
+            s.default_printer_id = Some(name.to_string());
+        }
     }
     // bluetooth.enabled/discoverable rows are dispatched to
     // the core Bluetooth backend: core values win.
-    if let Some(v) = core_bool(cfg, "bluetooth.enabled") {
+    if let Some(v) = core_bool(cfg, "bluetooth.enabled")? {
         s.bluetooth_enabled = v;
     }
-    if let Some(v) = core_bool(cfg, "bluetooth.discoverable") {
+    if let Some(v) = core_bool(cfg, "bluetooth.discoverable")? {
         s.bluetooth_discoverable = v;
     }
     Ok(s)
@@ -2218,26 +3103,31 @@ fn build_display(
     o: &StoredOverrides,
 ) -> Result<settings_display::DisplaySettings, String> {
     let text = text_overlay_known(
+        "display",
         &settings_display::DisplaySettings::default().to_config_string(),
         o,
         &["monitor."],
-    );
-    let mut s = settings_display::DisplaySettings::from_config_str(&text)
-        .map_err(|e| format!("display overrides are corrupt ({e}); refusing"))?;
+    )?;
+    let mut s = settings_display::DisplaySettings::from_config_str(&text).map_err(|e| {
+        format!(
+            "display overrides are corrupt ({}); refusing",
+            safe_text(&e.to_string(), 512)
+        )
+    })?;
+    let core_sleep = core_int_range(cfg, "power.screen_off_min", 0..=1440)?;
+    let core_require = core_bool(cfg, "accounts.require_password_on_wake")?;
     if o.get("sleep_after_minutes").is_none() {
-        if let Some(min) = cfg.get_int("power.screen_off_min") {
-            if (0..=1440).contains(&min) {
-                s.sleep_after_minutes = min as u16;
-            }
+        if let Some(min) = core_sleep {
+            s.sleep_after_minutes = min as u16;
         }
     }
     if o.get("lock_on_sleep").is_none() {
-        if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+        if let Some(v) = core_require {
             s.lock_on_sleep = v;
         }
     }
     // night_light.enabled is dispatched to the core row.
-    if let Some(v) = core_bool(cfg, "display.night_light") {
+    if let Some(v) = core_bool(cfg, "display.night_light")? {
         s.night_light.enabled = v;
     }
     Ok(s)
@@ -2271,18 +3161,21 @@ fn build_gaming(
         };
         settings_gaming::apply(&mut s, id, native);
     })?;
+    let core_game = core_bool(cfg, "gaming.game_mode")?;
+    let core_capture = core_bool(cfg, "gaming.capture")?;
+    let core_overlay = core_bool(cfg, "gaming.fps_overlay")?;
     if o.get("gaming.game_mode.enabled").is_none() {
-        if let Some(v) = core_bool(cfg, "gaming.game_mode") {
+        if let Some(v) = core_game {
             s.game_mode.enabled = v;
         }
     }
     if o.get("gaming.captures.enabled").is_none() {
-        if let Some(v) = core_bool(cfg, "gaming.capture") {
+        if let Some(v) = core_capture {
             s.captures.enabled = v;
         }
     }
     if o.get("gaming.overlay.enabled").is_none() {
-        if let Some(v) = core_bool(cfg, "gaming.fps_overlay") {
+        if let Some(v) = core_overlay {
             s.overlay.enabled = v;
         }
     }
@@ -2293,15 +3186,16 @@ fn build_notifications(
     o: &StoredOverrides,
 ) -> Result<settings_notifications::NotificationsSettings, String> {
     let text = text_overlay_known(
+        "notifications",
         &settings_notifications::NotificationsSettings::default().to_config_text(),
         o,
         &["app.", "focus.", "schedule."],
-    );
+    )?;
     settings_notifications::NotificationsSettings::from_config_text(&text).map_err(|errors| {
         let detail = errors
             .iter()
             .take(4)
-            .map(|e| e.to_string())
+            .map(|e| safe_text(&e.to_string(), 256))
             .collect::<Vec<_>>()
             .join("; ");
         format!("notifications overrides are corrupt ({detail}); refusing")
@@ -2313,6 +3207,19 @@ fn build_personalization(
     o: &StoredOverrides,
 ) -> Result<settings_personalization::PersonalizationSettings, String> {
     let m = "personalization";
+    o.reject_folded_variants(
+        m,
+        [
+            "personalization.effects.transparency",
+            "personalization.effects.animations",
+            "personalization.effects.reduce_motion",
+            "personalization.taskbar.auto_hide",
+            "personalization.lock_screen.show_notifications",
+            "personalization.taskbar.alignment",
+            "personalization.taskbar.position",
+            "personalization.color_filter.kind",
+        ],
+    )?;
     let mut s = settings_personalization::PersonalizationSettings::default();
     o.set_bool(
         m,
@@ -2367,10 +3274,10 @@ fn build_personalization(
     }
     // effects.reduce_motion is dispatched to the core
     // accessibility row; taskbar clock is core-owned.
-    if let Some(v) = core_bool(cfg, "accessibility.reduce_motion") {
+    if let Some(v) = core_bool(cfg, "accessibility.reduce_motion")? {
         s.effects.reduce_motion = v;
     }
-    if let Some(v) = core_bool(cfg, "personalization.taskbar_clock") {
+    if let Some(v) = core_bool(cfg, "personalization.taskbar_clock")? {
         s.taskbar.show_clock = v;
     }
     Ok(s)
@@ -2422,31 +3329,34 @@ fn build_power(
     // Core timeouts are session-wide single values; they
     // fill both sources (0 = never). Timeout rows on this
     // page are info-only, so there is no ext value to win.
-    if let Some(min) = cfg.get_int("power.screen_off_min") {
-        if (0..=1440).contains(&min) {
-            let v = (min > 0).then_some(min as u32);
-            s.timeouts.on_ac.screen_off_min = v;
-            s.timeouts.on_battery.screen_off_min = v;
-        }
+    if let Some(min) = core_int_range(cfg, "power.screen_off_min", 0..=1440)? {
+        let v = (min > 0).then_some(min as u32);
+        s.timeouts.on_ac.screen_off_min = v;
+        s.timeouts.on_battery.screen_off_min = v;
     }
-    if let Some(min) = cfg.get_int("power.sleep_min") {
-        if (0..=1440).contains(&min) {
-            let v = (min > 0).then_some(min as u32);
-            s.timeouts.on_ac.sleep_min = v;
-            s.timeouts.on_battery.sleep_min = v;
-        }
+    if let Some(min) = core_int_range(cfg, "power.sleep_min", 0..=1440)? {
+        let v = (min > 0).then_some(min as u32);
+        s.timeouts.on_ac.sleep_min = v;
+        s.timeouts.on_battery.sleep_min = v;
     }
+    // Judged unconditionally: an invalid core lid action
+    // must not hide behind an ext lid choice.
+    let core_lid = match core_string(cfg, "power.lid_action")? {
+        None => None,
+        Some(name) => Some(
+            settings_power::ButtonAction::from_name(name)
+                .ok_or_else(|| corrupt("power", "power.lid_action", name, "a known lid action"))?,
+        ),
+    };
     if o.get("power.buttons.lid_ac").is_none() && o.get("power.buttons.lid_battery").is_none() {
-        if let Some(action) = cfg
-            .get_string("power.lid_action")
-            .and_then(settings_power::ButtonAction::from_name)
-        {
+        if let Some(action) = core_lid {
             s.buttons.lid_close_ac = action;
             s.buttons.lid_close_battery = action;
         }
     }
+    let core_require = core_bool(cfg, "accounts.require_password_on_wake")?;
     if o.get("power.timeouts.require_sign_in_on_wake").is_none() {
-        if let Some(v) = core_bool(cfg, "accounts.require_password_on_wake") {
+        if let Some(v) = core_require {
             s.timeouts.require_sign_in_on_wake = v;
         }
     }
@@ -2458,6 +3368,18 @@ fn build_sound(
     o: &StoredOverrides,
 ) -> Result<settings_sound::SoundSettings, String> {
     let m = "sound";
+    o.reject_folded_variants(
+        m,
+        [
+            "sound.system_sounds",
+            "sound.visual_alerts",
+            "sound.mono_audio",
+            "sound.mic_enabled",
+            "sound.mic_access_mode",
+            "sound.system_sounds_volume",
+        ],
+    )?;
+    let core_mic = core_bool(cfg, "privacy.microphone")?;
     let mut s = settings_sound::SoundSettings::default();
     o.set_bool(m, "sound.system_sounds", &mut s.system_sounds.enabled)?;
     o.set_bool(m, "sound.visual_alerts", &mut s.system_sounds.visual_alerts)?;
@@ -2478,11 +3400,11 @@ fn build_sound(
         s.system_sounds.volume = settings_sound::Volume::new(u16::from(v));
     }
     // sound.system_sounds is dispatched to the core row.
-    if let Some(v) = core_bool(cfg, "sound.system_sounds") {
+    if let Some(v) = core_bool(cfg, "sound.system_sounds")? {
         s.system_sounds.enabled = v;
     }
     if o.get("sound.mic_enabled").is_none() {
-        if let Some(v) = core_bool(cfg, "privacy.microphone") {
+        if let Some(v) = core_mic {
             s.mic_privacy.microphone_enabled = v;
         }
     }
@@ -2588,14 +3510,13 @@ fn build_system_update(
     // update.channel is dispatched to the core row (core
     // spelling is the channel key); update.auto fills the
     // auto-check gap.
-    if let Some(channel) = cfg
-        .get_string("update.channel")
-        .and_then(settings_system_update::UpdateChannel::from_key)
-    {
-        s.update.channel = channel;
+    if let Some(name) = core_string(cfg, "update.channel")? {
+        s.update.channel = settings_system_update::UpdateChannel::from_key(name)
+            .ok_or_else(|| corrupt(m, "update.channel", name, "a known update channel"))?;
     }
+    let core_auto = core_bool(cfg, "update.auto")?;
     if o.get("update.auto_check").is_none() {
-        if let Some(v) = core_bool(cfg, "update.auto") {
+        if let Some(v) = core_auto {
             s.update.auto_check = v;
             if !v {
                 s.update.auto_download = false;
@@ -2619,8 +3540,19 @@ fn translate_override(key: &str, value: &str, existing_line: Option<&str>) -> St
         _ => {}
     }
     if let Some(bare) = value.strip_suffix('%') {
-        let numeric_existing = existing_value.is_some_and(|v| v.trim().parse::<f64>().is_ok());
-        if (numeric_existing || key.ends_with("_pct")) && bare.trim().parse::<f64>().is_ok() {
+        // Plain finite decimal only: `inf%`/`nan%`/`1e9%`
+        // parse as f64 but were never written by a stepper.
+        let plain_decimal = |t: &str| {
+            let t = t.trim();
+            !t.is_empty()
+                && t.len() <= 16
+                && t.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && t.matches('.').count() <= 1
+                && t.parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && (0.0..=1000.0).contains(&n))
+        };
+        let numeric_existing = existing_value.is_some_and(plain_decimal);
+        if (numeric_existing || key.ends_with("_pct")) && plain_decimal(bare) {
             return bare.trim().to_string();
         }
     }
@@ -2653,18 +3585,18 @@ fn canonical_value<'a>(canonical: &'a str, key: &str) -> Option<&'a str> {
 fn override_survives(
     module: &str,
     base_lines: &[String],
-    canonical: &str,
+    canonical_values: &std::collections::HashMap<String, String>,
     key: &str,
     translated: &str,
     allow_probe: bool,
 ) -> bool {
-    if canonical_value(canonical, key) == Some(translated) {
+    if canonical_values.get(key).map(String::as_str) == Some(translated) {
         return true;
     }
     if !allow_probe {
         return false;
     }
-    let Some(merged_value) = canonical_value(canonical, key) else {
+    let Some(merged_value) = canonical_values.get(key).map(String::as_str) else {
         return false;
     };
     let mut probe_lines: Vec<String> = base_lines.to_vec();
@@ -2684,20 +3616,39 @@ fn override_survives(
 // ------------------------------------------------------------ external syncs
 
 fn sync_env(roots: &BackendRoots, canonical: &str, report: &mut SyncReport) -> Result<(), String> {
-    let settings = settings_env::EnvSettings::from_text(canonical);
+    let (settings, skipped) =
+        settings_env::EnvSettings::from_text_counted(canonical).map_err(|e| safe_text(&e, 512))?;
+    if skipped > 0 {
+        return Err(
+            "advanced canonical state drops lines on reparse; refusing external sync".into(),
+        );
+    }
+    if settings.set.user.len() > 512 {
+        return Err(
+            "advanced user variables exceed the external sync budget; refusing whole".into(),
+        );
+    }
     let mut out = String::from(
         "# Generated by CrabbyFiles Settings (Advanced / environment).\n\
          # User-scope variables for the systemd user session.\n",
     );
     let mut refused = 0usize;
+    let mut seen_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for v in &settings.set.user {
+        if !seen_names.insert(v.name.as_str()) {
+            // Duplicate identity: first wins, later spellings
+            // never overwrite in the generated file.
+            refused += 1;
+            continue;
+        }
         // environment.d is line-based and systemd expands
         // it: any control character in name or value (tab
         // included here — the merge-time tab allowance does
         // not extend to this file) refuses the variable.
         if !settings_env::valid_name(&v.name)
-            || v.name.chars().any(|c| c.is_control())
-            || v.value.chars().any(|c| c.is_control())
+            || v.value.len() > 8192
+            || v.name.chars().any(is_invisible)
+            || v.value.chars().any(is_invisible)
         {
             refused += 1;
             continue;
@@ -2718,6 +3669,9 @@ fn sync_env(roots: &BackendRoots, canonical: &str, report: &mut SyncReport) -> R
         } else {
             out.push_str(&format!("{}={}\n", v.name, v.value));
         }
+    }
+    if out.len() > 256 * 1024 {
+        return Err("environment.d sync exceeds the external budget; refusing whole".into());
     }
     let path = roots
         .config_home
@@ -2747,7 +3701,7 @@ fn xml_escape(s: &str) -> String {
     // (invalid in XML 1.0 even as character references, so
     // they become U+FFFD rather than breaking the document
     // or smuggling markup through a font family name).
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(4096));
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -2755,7 +3709,7 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if c.is_control() => out.push('\u{fffd}'),
+            c if is_invisible(c) => out.push('\u{fffd}'),
             c => out.push(c),
         }
     }
@@ -2767,7 +3721,11 @@ fn sync_fonts(
     canonical: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
-    let settings = settings_fonts::FontsSettings::from_text(canonical);
+    let (settings, skipped) = settings_fonts::FontsSettings::from_text_counted(canonical)
+        .map_err(|e| safe_text(&e, 512))?;
+    if skipped > 0 {
+        return Err("fonts canonical state drops lines on reparse; refusing external sync".into());
+    }
     let mut hidden: Vec<String> = settings
         .inventory
         .faces
@@ -2777,6 +3735,9 @@ fn sync_fonts(
         .collect();
     hidden.sort();
     hidden.dedup();
+    if hidden.len() > 512 || hidden.iter().any(|f| f.is_empty() || f.len() > 256) {
+        return Err("hidden font families exceed the external sync budget; refusing whole".into());
+    }
     let path = roots
         .config_home
         .join("fontconfig")
@@ -2802,6 +3763,9 @@ fn sync_fonts(
         ));
     }
     out.push_str("</fontconfig>\n");
+    if out.len() > 256 * 1024 {
+        return Err("fontconfig sync exceeds the external budget; refusing whole".into());
+    }
     write_atomic_0600(&path, &out)?;
     report.external.push(path);
     report.notes.push(format!(
@@ -2826,7 +3790,7 @@ fn systemd_quote(arg: &str, is_program: bool) -> String {
     let needs_quote = arg.is_empty()
         || arg.chars().any(|c| {
             c.is_whitespace()
-                || c.is_control()
+                || is_invisible(c)
                 || matches!(
                     c,
                     ';' | '&'
@@ -2858,7 +3822,7 @@ fn systemd_quote(arg: &str, is_program: bool) -> String {
     // would not neutralise a raw newline.
     let cleaned: String = arg
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_invisible(c) { ' ' } else { c })
         .collect();
     let arg = cleaned.replace('%', "%%").replace('$', "$$");
     if needs_quote {
@@ -2873,15 +3837,19 @@ fn systemd_quote(arg: &str, is_program: bool) -> String {
 /// forge extra unit directives.
 fn unit_description(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(256)
+        .map(|c| if is_invisible(c) { ' ' } else { c })
         .collect()
 }
 
 fn on_calendar(trigger: settings_scheduler::Trigger) -> Option<String> {
     use settings_scheduler::Trigger;
+    let valid_time = |hour: u32, min: u32| hour <= 23 && min <= 59;
     Some(match trigger {
-        Trigger::Daily { hour, min } => format!("*-*-* {hour:02}:{min:02}:00"),
-        Trigger::Weekly { days, hour, min } => {
+        Trigger::Daily { hour, min } if valid_time(hour, min) => {
+            format!("*-*-* {hour:02}:{min:02}:00")
+        }
+        Trigger::Weekly { days, hour, min } if valid_time(hour, min) && days & !0x7f == 0 => {
             const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
             let list: Vec<&str> = (0..7)
                 .filter(|d| days & (1 << d) != 0)
@@ -2892,8 +3860,10 @@ fn on_calendar(trigger: settings_scheduler::Trigger) -> Option<String> {
             }
             format!("{} *-*-* {hour:02}:{min:02}:00", list.join(","))
         }
-        Trigger::Monthly { day, hour, min } => format!("*-*-{day:02} {hour:02}:{min:02}:00"),
-        Trigger::Interval { .. } | Trigger::AtLogon | Trigger::AtBoot => return None,
+        Trigger::Monthly { day, hour, min } if valid_time(hour, min) && (1..=31).contains(&day) => {
+            format!("*-*-{day:02} {hour:02}:{min:02}:00")
+        }
+        _ => return None,
     })
 }
 
@@ -2903,20 +3873,55 @@ fn sync_scheduler(
     report: &mut SyncReport,
 ) -> Result<(), String> {
     use settings_scheduler::{MissedPolicy, Trigger};
-    let settings = settings_scheduler::SchedulerSettings::from_text(canonical);
+    let (settings, skipped) = settings_scheduler::SchedulerSettings::from_text_counted(canonical)
+        .map_err(|e| safe_text(&e, 512))?;
+    if skipped > 0 {
+        return Err(
+            "scheduler canonical state drops lines on reparse; refusing external sync".into(),
+        );
+    }
     let unit_dir = roots.config_home.join("systemd").join("user");
     let mut desired: Vec<String> = Vec::new();
+    let mut refused_tasks = 0usize;
     if settings.scheduler.enabled {
-        for task in settings.scheduler.tasks.iter().filter(|t| t.enabled) {
-            if !settings_scheduler::valid_task_id(&task.id)
+        let enabled: Vec<_> = settings
+            .scheduler
+            .tasks
+            .iter()
+            .filter(|t| t.enabled)
+            .collect();
+        if enabled.len() > 256 {
+            return Err(
+                "enabled scheduler tasks exceed the external sync budget; refusing whole".into(),
+            );
+        }
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for task in enabled {
+            // Every argv element and the trigger are judged
+            // before any unit is written for this task: an
+            // invalid trigger must never fall through to the
+            // AtLogon service shape, and invisible material
+            // in a name/program/arg refuses the task whole.
+            let trigger_ok = match task.trigger {
+                Trigger::AtLogon | Trigger::AtBoot => true,
+                Trigger::Interval { minutes, .. } => (1..=525_600).contains(&minutes),
+                t => on_calendar(t).is_some(),
+            };
+            if !seen_ids.insert(task.id.as_str())
+                || !settings_scheduler::valid_task_id(&task.id)
                 || !settings_scheduler::valid_program(&task.program)
-                || task.name.chars().any(|c| c.is_control())
-                || task.args.iter().any(|a| a.chars().any(|c| c.is_control()))
+                || task.name.len() > 256
+                || task.name.chars().any(is_invisible)
+                || task.program.chars().any(is_invisible)
+                || task.args.len() > 64
+                || task.args.iter().map(|a| a.len()).sum::<usize>() > 8192
+                || task
+                    .args
+                    .iter()
+                    .any(|a| a.len() > 4096 || a.chars().any(is_invisible))
+                || !trigger_ok
             {
-                report.notes.push(format!(
-                    "task {:?} refused (invalid id/program)",
-                    crate::core::bounded_echo(&task.id)
-                ));
+                refused_tasks += 1;
                 continue;
             }
             let base = format!("crabby-task-{}", task.id);
@@ -3003,18 +4008,38 @@ fn sync_scheduler(
             ));
         }
         names.sort();
+        let desired_set: std::collections::HashSet<&str> =
+            desired.iter().map(String::as_str).collect();
+        let mut remove_errors = 0usize;
+        let mut first_remove_error: Option<String> = None;
         for name in names {
             let ours = name.starts_with("crabby-task-")
                 && (name.ends_with(".timer") || name.ends_with(".service"));
-            if ours && !desired.contains(&name) {
+            if ours && !desired_set.contains(name.as_str()) {
                 let path = unit_dir.join(&name);
                 match remove_regular(&path) {
                     Ok(true) => report.external.push(path),
                     Ok(false) => {}
-                    Err(e) => report.notes.push(e),
+                    Err(e) => {
+                        remove_errors += 1;
+                        if first_remove_error.is_none() {
+                            first_remove_error = Some(safe_text(&e, 256));
+                        }
+                    }
                 }
             }
         }
+        if remove_errors > 0 {
+            report.notes.push(format!(
+                "{remove_errors} stale unit(s) could not be removed ({})",
+                first_remove_error.unwrap_or_default()
+            ));
+        }
+    }
+    if refused_tasks > 0 {
+        report.notes.push(format!(
+            "{refused_tasks} task(s) refused (invalid id/program/args/trigger)"
+        ));
     }
     if !desired.is_empty() {
         report.notes.push(
@@ -3353,12 +4378,14 @@ mod integrity_tests {
         )
         .unwrap();
         assert_eq!(report.merged, 1);
-        // Duplicate keys deduped, last wins, noted.
+        // Same-value duplicates dedupe and are noted;
+        // conflicting duplicates refuse whole in either order
+        // (never last-wins granting over a restriction).
         let report = sync_module(
             &r,
             "fonts",
             &[
-                ("fonts.show_hidden".into(), "off".into()),
+                ("fonts.show_hidden".into(), "on".into()),
                 ("fonts.show_hidden".into(), "on".into()),
             ],
         )
@@ -3367,6 +4394,22 @@ mod integrity_tests {
         assert_eq!(report.unmerged, 0);
         assert!(report.notes.iter().any(|n| n.contains("duplicate")));
         assert!(state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())));
+        for pair in [
+            [
+                ("fonts.show_hidden".into(), "off".into()),
+                ("fonts.show_hidden".into(), "on".into()),
+            ],
+            [
+                ("fonts.show_hidden".into(), "on".into()),
+                ("fonts.show_hidden".into(), "off".into()),
+            ],
+        ] {
+            assert!(sync_module(&r, "fonts", &pair).is_err());
+            assert!(
+                state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())),
+                "conflicting duplicate changed state"
+            );
+        }
     }
 
     #[test]
@@ -3377,15 +4420,15 @@ mod integrity_tests {
             "advanced",
             &[
                 ("user.BAD\r".into(), "on".into()),
-                ("user.OK".into(), "a\rb".into()),
+                ("user.BADVAL".into(), "a\rb".into()),
                 ("user.OK".into(), "a\tb".into()),
             ],
         )
         .unwrap();
-        // CR key is refused; the two OK values dedupe to
-        // the tab one (documented value allowance), merging.
+        // CR key and CR value are refused unmerged; the tab
+        // value (documented allowance) merges.
         assert_eq!(report.merged, 1);
-        assert_eq!(report.unmerged, 1);
+        assert_eq!(report.unmerged, 2);
         let report = sync_module(
             &r,
             "fonts",
@@ -3460,11 +4503,12 @@ mod integrity_tests {
             std::fs::read_to_string(victim_dir.join("crabby-task-x.timer")).unwrap(),
             "keep"
         );
-        // Scheduler sync through the symlinked unit dir also
-        // leaves the victim alone (stale removal refused).
-        let report = sync_module(&r, "scheduler", &[]).unwrap();
+        // Scheduler sync through the symlinked unit dir
+        // refuses whole at preflight, before writing state,
+        // and leaves the victim alone.
+        let err = sync_module(&r, "scheduler", &[]).expect_err("symlinked unit dir refused");
+        assert!(err.contains("symlink"), "{err}");
         assert!(victim_dir.join("crabby-task-x.timer").exists());
-        assert!(report.notes.iter().any(|n| n.contains("symlink")));
     }
 
     #[cfg(unix)]
@@ -4109,14 +5153,16 @@ mod chief1011_tests {
             ("level".into(), "50%".into()),
         ]);
         let out = text_overlay_known(
+            "test",
             "enabled=false\nenabled=false\nlevel=10",
             &overrides,
             &["monitor."],
-        );
+        )
+        .unwrap();
         assert_eq!(out, "enabled=true\nenabled=false\nlevel=50\nmonitor.a=2");
         // Empty overrides: normalised text only, no index.
         assert_eq!(
-            text_overlay_known("a=1\n", &StoredOverrides(Vec::new()), &[]),
+            text_overlay_known("test", "a=1\n", &StoredOverrides(Vec::new()), &[]).unwrap(),
             "a=1"
         );
         // Replay: first row per id wins; duplicate row ignored
@@ -4160,17 +5206,16 @@ mod chief1111_tests {
         // first appended line carrying that derived key
         // (monitor.b=x=3), exactly as the rescan did.
         let overrides = StoredOverrides(vec![
-            (" monitor.a ".into(), "1".into()),
-            (" monitor.a ".into(), "2".into()),
             ("monitor.b=x".into(), "3".into()),
             ("monitor.b=x".into(), "4".into()),
             ("monitor.b".into(), "5".into()),
         ]);
-        let out = text_overlay_known("enabled=true", &overrides, &["monitor.", " monitor."]);
-        assert_eq!(
-            out,
-            "enabled=true\n monitor.a =1\n monitor.a =2\nmonitor.b=5\nmonitor.b=x=4"
-        );
+        let out = text_overlay_known("test", "enabled=true", &overrides, &["monitor."]).unwrap();
+        assert_eq!(out, "enabled=true\nmonitor.b=5\nmonitor.b=x=4");
+        // A whitespace-padded record key is a folded spelling
+        // and now refuses instead of appending unseen.
+        let padded = StoredOverrides(vec![(" monitor.a ".into(), "1".into())]);
+        assert!(text_overlay_known("test", "enabled=true", &padded, &["monitor."]).is_err());
     }
 }
 
@@ -4196,5 +5241,316 @@ mod path_echo_pin_tests {
         assert_bounded_row(&row);
         let row = read_bounded_regular(Path::new("/tmp")).unwrap_err();
         assert!(row.contains("\"/tmp\""), "{row}");
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::settings_backends::{HostStatus, MockRunner};
+    use crate::settings_personalization::OsKind;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletbe-hard-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn cfg_with(pairs: &[(&str, &str)]) -> foundation::Config {
+        let mut cfg = foundation::Config::new();
+        for (k, v) in pairs {
+            cfg.set(k, foundation::ConfigValue::String((*v).to_string()));
+        }
+        cfg
+    }
+
+    #[test]
+    fn state_file_unknown_module_cannot_traverse() {
+        let r = roots("traverse");
+        for module in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            "fonts\u{200b}",
+            "FONTS",
+            "",
+        ] {
+            let path = state_file(&r, module);
+            assert_eq!(path.parent(), Some(r.state_dir.as_path()), "{module:?}");
+            assert_eq!(
+                path.file_name().unwrap().to_string_lossy(),
+                "__invalid_module__.txt"
+            );
+        }
+        assert_eq!(
+            state_file(&r, "fonts")
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "fonts.txt"
+        );
+        // Unknown-module load error is bounded/escaped.
+        let hostile = format!("\n\u{1b}{}", "x".repeat(100_000));
+        match load_state(&r, &hostile) {
+            StateLoad::Corrupt(reason) => {
+                assert!(reason.len() < 300, "{reason}");
+                assert!(!reason.contains('\u{1b}'));
+            }
+            other => panic!("expected Corrupt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_and_suffix_are_bounded_and_redacted_benign_exact() {
+        // Benign exact.
+        assert_eq!(
+            safe_text("password policy: weekly", 128),
+            "password policy: weekly"
+        );
+        assert_eq!(safe_value("secretary", "weekly"), "weekly");
+        assert_eq!(safe_value("accounts.sync.passwords", "on"), "on");
+        // Credential-shaped redacts.
+        assert_eq!(
+            safe_value("accounts.sync.passwords", "hunter2secret"),
+            "[redacted]"
+        );
+        assert_eq!(safe_text("token=hunter2secret", 128), "[redacted]");
+        let report = SyncReport {
+            state_file: PathBuf::from("/tmp/password=hunter2secret/state.txt"),
+            external: (0..100)
+                .map(|i| PathBuf::from(format!("/tmp/{i}")))
+                .collect(),
+            notes: (0..100)
+                .map(|i| format!("note {i} token=hunter2secret {}", "x".repeat(1000)))
+                .collect(),
+            merged: 1,
+            unmerged: 0,
+            skipped_lines: 0,
+        };
+        let debug = format!("{report:?}");
+        assert!(!debug.contains("hunter2secret"), "{debug}");
+        assert!(debug.len() < 6000, "{}", debug.len());
+        let suffix = report.suffix();
+        assert!(!suffix.contains("hunter2secret"), "{suffix}");
+        assert!(!suffix.contains('\n'));
+        assert!(suffix.len() < 6000, "{}", suffix.len());
+        assert!(suffix.contains("more synced"));
+        let load = StateLoad::Present {
+            canonical: format!("user.API_TOKEN=hunter2secret\n{}", "k=v\n".repeat(100)),
+            skipped: 0,
+        };
+        let debug = format!("{load:?}");
+        assert!(!debug.contains("hunter2secret"), "{debug}");
+        assert!(debug.len() < 2000, "{}", debug.len());
+        let roots_debug = format!(
+            "{:?}",
+            BackendRoots {
+                state_dir: PathBuf::from("/tmp/password=hunter2secret"),
+                config_home: PathBuf::from("/home/user/.config"),
+            }
+        );
+        assert!(!roots_debug.contains("hunter2secret"), "{roots_debug}");
+        assert!(roots_debug.contains("/home/user/.config"), "{roots_debug}");
+    }
+
+    #[test]
+    fn sync_folded_and_invisible_keys_refuse_or_unmerge() {
+        let r = roots("folded-sync");
+        sync_module(&r, "fonts", &[("fonts.show_hidden".into(), "on".into())]).unwrap();
+        for key in [
+            "FONTS.SHOW_HIDDEN",
+            "fonts-show-hidden",
+            "fonts.show\u{200b}_hidden",
+            "ｆｏｎｔｓ.show_hidden",
+            " fonts.show_hidden",
+        ] {
+            let err = sync_module(&r, "fonts", &[(key.into(), "off".into())])
+                .expect_err("folded key must refuse");
+            assert!(err.contains("folded"), "{key:?}: {err}");
+            assert!(
+                state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())),
+                "folded key changed state"
+            );
+        }
+        // Aggregate flood refuses whole before work.
+        let flood: Vec<(String, String)> = (0..2000)
+            .map(|i| (format!("fonts.k{i}"), "on".into()))
+            .collect();
+        assert!(sync_module(&r, "fonts", &flood).is_err());
+        let big = vec![("fonts.preview".into(), "x".repeat(600_000))];
+        assert!(sync_module(&r, "fonts", &big).is_err());
+        // Clear under a folded spelling refuses.
+        assert!(clear_module_keys(&r, "fonts", &["FONTS.SHOW_HIDDEN".into()]).is_err());
+        assert!(state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())));
+    }
+
+    #[test]
+    fn write_state_text_preserves_corrupt_existing_until_reset() {
+        let r = roots("write-corrupt");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(state_file(&r, "fonts"), "fonts.show_hidden=banana\n").unwrap();
+        let before = std::fs::read_to_string(state_file(&r, "fonts")).unwrap();
+        assert!(write_state_text(
+            &r,
+            "fonts",
+            &settings_fonts::FontsSettings::default().to_text()
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(state_file(&r, "fonts")).unwrap(),
+            before
+        );
+        assert!(reset_module_state(&r, "fonts").unwrap());
+        write_state_text(
+            &r,
+            "fonts",
+            &settings_fonts::FontsSettings::default().to_text(),
+        )
+        .unwrap();
+        // Surface modules reset explicitly too.
+        std::fs::write(state_file(&r, "sound"), "garbage\n").unwrap();
+        assert!(reset_module_state(&r, "sound").unwrap());
+        assert!(!state_file(&r, "sound").exists());
+    }
+
+    #[test]
+    fn canonical_budget_and_reparse_invariant() {
+        assert!(canonical_text("fonts", &"x".repeat(MAX_STATE_BYTES as usize + 1)).is_err());
+        assert!(canonical_text("fonts", &"a=b\n".repeat(MAX_STATE_LINES + 1)).is_err());
+        let (canonical, skipped) = canonical_text("fonts", "fonts.show_hidden=true\n").unwrap();
+        assert_eq!(skipped, 0);
+        let (again, _) = canonical_text("fonts", &canonical).unwrap();
+        assert_eq!(canonical, again);
+        // Parser error detail is bounded and redacted.
+        let err = canonical_text("accounts", "signin.password=hunter2secret\n").unwrap_err();
+        assert!(!err.contains("hunter2secret"), "{err}");
+        assert!(err.len() < 600, "{err}");
+    }
+
+    #[test]
+    fn executor_folded_wrong_typed_and_duplicate_config_refuses() {
+        // Folded ext key: restrictive require-on-wake under an
+        // alternate spelling must not be read as absent.
+        for pairs in [
+            vec![("ext.accounts.accounts.signin.require-on-wake", "on")],
+            vec![("ext.accounts.accounts.signin.REQUIRE_ON_WAKE", "on")],
+            vec![
+                ("ext.accounts.accounts.signin.require_on_wake", "on"),
+                ("ext.accounts.accounts.signin.require-on-wake", "off"),
+            ],
+            vec![
+                ("ext.accounts.accounts.signin.require-on-wake", "off"),
+                ("ext.accounts.accounts.signin.require_on_wake", "on"),
+            ],
+        ] {
+            let cfg = cfg_with(&pairs);
+            let mock = MockRunner::new();
+            let out = non_applet_host_outcome("accounts", &cfg, &mock, OsKind::Linux).unwrap();
+            assert_eq!(
+                out.status,
+                HostStatus::Refused,
+                "{pairs:?}: {}",
+                out.message
+            );
+            assert!(mock.calls().is_empty());
+        }
+        // Wrong-typed restrictive core values refuse.
+        let mut cfg = foundation::Config::new();
+        cfg.set(
+            "accounts.require_password_on_wake",
+            foundation::ConfigValue::String("true".into()),
+        );
+        let mock = MockRunner::new();
+        let out = non_applet_host_outcome("accounts", &cfg, &mock, OsKind::Linux).unwrap();
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        assert!(mock.calls().is_empty());
+        // Folded core key refuses.
+        let mut cfg = foundation::Config::new();
+        cfg.set(
+            "Accounts.Require_Password_On_Wake",
+            foundation::ConfigValue::Bool(true),
+        );
+        let mock = MockRunner::new();
+        let out = non_applet_host_outcome("accounts", &cfg, &mock, OsKind::Linux).unwrap();
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        assert!(mock.calls().is_empty());
+        // Wrong-typed/out-of-range core int and invalid core
+        // choice refuse instead of defaulting.
+        let mut cfg = foundation::Config::new();
+        cfg.set(
+            "power.screen_off_min",
+            foundation::ConfigValue::String("5".into()),
+        );
+        assert_eq!(
+            non_applet_host_outcome("display", &cfg, &MockRunner::new(), OsKind::Linux)
+                .unwrap()
+                .status,
+            HostStatus::Refused
+        );
+        let cfg = cfg_with(&[("update.channel", "nightly-secret")]);
+        let out = non_applet_host_outcome("system_update", &cfg, &MockRunner::new(), OsKind::Linux)
+            .unwrap();
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        // Option-shaped printer name never reaches argv.
+        let cfg = cfg_with(&[("ext.devices.defaults.printer", "-oProxyCommand=evil")]);
+        let mock = MockRunner::new();
+        let out = non_applet_host_outcome("devices", &cfg, &mock, OsKind::Linux).unwrap();
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        assert!(mock.calls().is_empty());
+        // Benign exact still applies.
+        let cfg = cfg_with(&[("ext.accounts.accounts.signin.require_on_wake", "on")]);
+        let out =
+            non_applet_host_outcome("accounts", &cfg, &MockRunner::new(), OsKind::Linux).unwrap();
+        assert_ne!(out.status, HostStatus::Refused, "{}", out.message);
+    }
+
+    #[test]
+    fn external_serializers_judge_invisible_and_invalid() {
+        assert_eq!(xml_escape("A\u{202e}B\u{fffe}C"), "A\u{fffd}B\u{fffd}C");
+        assert_eq!(unit_description("a\u{202e}b\nc"), "a b c");
+        assert_eq!(systemd_quote("a\u{200b}b", false), "\"a b\"");
+        assert!(on_calendar(settings_scheduler::Trigger::Daily { hour: 99, min: 0 }).is_none());
+        assert!(on_calendar(settings_scheduler::Trigger::Monthly {
+            day: 0,
+            hour: 1,
+            min: 0
+        })
+        .is_none());
+        assert!(on_calendar(settings_scheduler::Trigger::Daily { hour: 2, min: 30 }).is_some());
+        // Percent translation rejects non-stepper spellings.
+        assert_eq!(translate_override("x_pct", "inf%", None), "inf%");
+        assert_eq!(translate_override("x_pct", "1e9%", None), "1e9%");
+        assert_eq!(translate_override("x_pct", "50%", None), "50");
+    }
+
+    #[test]
+    fn state_scalars_redact_credential_values_benign_exact() {
+        let r = roots("scalars");
+        sync_module(
+            &r,
+            "advanced",
+            &[
+                ("user.API_TOKEN".into(), "hunter2secret".into()),
+                ("user.PLAIN".into(), "hello".into()),
+            ],
+        )
+        .unwrap();
+        let scalars = state_scalars(&r, "advanced");
+        assert!(
+            scalars.contains(&("user.API_TOKEN".into(), "[redacted]".into())),
+            "{scalars:?}"
+        );
+        assert!(
+            scalars.contains(&("user.PLAIN".into(), "hello".into())),
+            "{scalars:?}"
+        );
     }
 }
