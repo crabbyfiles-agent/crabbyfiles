@@ -1139,8 +1139,12 @@ pub fn validate_tag_value(field: TagField, value: &str) -> PropertiesResult<Stri
     match field {
         TagField::Year => {
             // Accept YYYY, YYYY-MM, YYYY-MM-DD (ID3 TDRC / Vorbis DATE).
-            let ok = value.len() >= 4
-                && value[..4].bytes().all(|b| b.is_ascii_digit())
+            // Boundary-safe: a multibyte Year (e.g. two euro
+            // signs, 6 bytes) must get the named error below,
+            // not a char-boundary panic on `value[..4]`.
+            let ok = value
+                .get(..4)
+                .is_some_and(|head| head.bytes().all(|b| b.is_ascii_digit()))
                 && (value.len() == 4
                     || (value.as_bytes().get(4) == Some(&b'-')
                         && value[5..].bytes().all(|b| b.is_ascii_digit() || b == b'-')));
@@ -4585,6 +4589,21 @@ fn tiff_entry<'a>(ifd: &'a TiffIfd, tag: u16) -> Option<&'a TiffEntry> {
     ifd.entries.iter().find(|e| e.tag == tag)
 }
 
+/// First non-empty value among duplicate entries for a
+/// managed tag. A duplicate whose first copy is empty (or
+/// the wrong type) must not shadow a later copy carrying
+/// the real value: reads, seeding and the comments-strip
+/// gate all go through here, and the apply path's
+/// set/remove already collapse every duplicate, so a
+/// strip that sees the value really removes all copies.
+fn tiff_first_value(
+    ifd: &TiffIfd,
+    tag: u16,
+    value: fn(&TiffEntry) -> Option<String>,
+) -> Option<String> {
+    ifd.entries.iter().filter(|e| e.tag == tag).find_map(value)
+}
+
 fn tiff_set_entry(ifd: &mut TiffIfd, entry: TiffEntry) {
     ifd.entries.retain(|e| e.tag != entry.tag);
     ifd.entries.push(entry);
@@ -5175,7 +5194,15 @@ fn parse_exif_stamp(text: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
 fn exif_year_value(doc: &TiffDoc) -> Option<String> {
     let exif = &doc.ifds[doc.exif_ifd_index()?];
     for tag in [EXIF_TAG_DATE_TIME_ORIGINAL, EXIF_TAG_CREATE_DATE] {
-        if let Some(stamp) = tiff_entry(exif, tag).and_then(tiff_ascii_value) {
+        // Duplicate stamps: first parseable copy wins, an
+        // empty/unparseable first copy shadows nothing.
+        let stamp = exif
+            .entries
+            .iter()
+            .filter(|e| e.tag == tag)
+            .filter_map(tiff_ascii_value)
+            .find(|stamp| parse_exif_stamp(stamp).is_some());
+        if let Some(stamp) = stamp {
             if let Some((year, month, day, ..)) = parse_exif_stamp(&stamp) {
                 return Some(if month == 0 {
                     format!("{year:04}")
@@ -5265,9 +5292,12 @@ fn apply_exif_edits(doc: &mut TiffDoc, edits: &[TagEdit], format: &str) -> Prope
                     [EXIF_TAG_DATE_TIME_ORIGINAL, EXIF_TAG_CREATE_DATE]
                         .iter()
                         .find_map(|tag| {
-                            tiff_entry(&doc.ifds[exif], *tag)
-                                .and_then(tiff_ascii_value)
-                                .and_then(|s| parse_exif_stamp(&s))
+                            doc.ifds[exif]
+                                .entries
+                                .iter()
+                                .filter(|e| e.tag == *tag)
+                                .filter_map(tiff_ascii_value)
+                                .find_map(|s| parse_exif_stamp(&s))
                         })
                 });
                 let month = match parts.get(1) {
@@ -5428,20 +5458,19 @@ fn read_jpeg_tags(data: &[u8]) -> PropertiesResult<TagSet> {
     if let Some(&i) = jpeg_exif_segment_indices(&segments).first() {
         if let Ok(doc) = parse_tiff(&segments[i].body.as_ref().unwrap()[6..]) {
             let ifd0 = &doc.ifds[0];
-            title = tiff_entry(ifd0, EXIF_TAG_XP_TITLE)
-                .and_then(tiff_xp_value)
-                .or_else(|| {
-                    tiff_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION).and_then(tiff_ascii_value)
-                });
-            artist = tiff_entry(ifd0, EXIF_TAG_XP_AUTHOR)
-                .and_then(tiff_xp_value)
-                .or_else(|| tiff_entry(ifd0, EXIF_TAG_ARTIST).and_then(tiff_ascii_value));
+            title = tiff_first_value(ifd0, EXIF_TAG_XP_TITLE, tiff_xp_value)
+                .or_else(|| tiff_first_value(ifd0, EXIF_TAG_IMAGE_DESCRIPTION, tiff_ascii_value));
+            artist = tiff_first_value(ifd0, EXIF_TAG_XP_AUTHOR, tiff_xp_value)
+                .or_else(|| tiff_first_value(ifd0, EXIF_TAG_ARTIST, tiff_ascii_value));
             year = exif_year_value(&doc);
-            comment = tiff_entry(ifd0, EXIF_TAG_XP_COMMENT).and_then(tiff_xp_value);
+            comment = tiff_first_value(ifd0, EXIF_TAG_XP_COMMENT, tiff_xp_value);
             if comment.is_none() {
                 if let Some(exif) = doc.exif_ifd_index() {
-                    comment = tiff_entry(&doc.ifds[exif], EXIF_TAG_USER_COMMENT)
-                        .and_then(tiff_user_comment_value);
+                    comment = tiff_first_value(
+                        &doc.ifds[exif],
+                        EXIF_TAG_USER_COMMENT,
+                        tiff_user_comment_value,
+                    );
                 }
             }
         }
@@ -5496,17 +5525,18 @@ pub(crate) fn exif_tiff_fields(tiff: &[u8]) -> Option<Vec<(TagField, String)>> {
     }
     let doc = parse_tiff(tiff).ok()?;
     let ifd0 = &doc.ifds[0];
-    let title = tiff_entry(ifd0, EXIF_TAG_XP_TITLE)
-        .and_then(tiff_xp_value)
-        .or_else(|| tiff_entry(ifd0, EXIF_TAG_IMAGE_DESCRIPTION).and_then(tiff_ascii_value));
-    let artist = tiff_entry(ifd0, EXIF_TAG_XP_AUTHOR)
-        .and_then(tiff_xp_value)
-        .or_else(|| tiff_entry(ifd0, EXIF_TAG_ARTIST).and_then(tiff_ascii_value));
-    let mut comment = tiff_entry(ifd0, EXIF_TAG_XP_COMMENT).and_then(tiff_xp_value);
+    let title = tiff_first_value(ifd0, EXIF_TAG_XP_TITLE, tiff_xp_value)
+        .or_else(|| tiff_first_value(ifd0, EXIF_TAG_IMAGE_DESCRIPTION, tiff_ascii_value));
+    let artist = tiff_first_value(ifd0, EXIF_TAG_XP_AUTHOR, tiff_xp_value)
+        .or_else(|| tiff_first_value(ifd0, EXIF_TAG_ARTIST, tiff_ascii_value));
+    let mut comment = tiff_first_value(ifd0, EXIF_TAG_XP_COMMENT, tiff_xp_value);
     if comment.is_none() {
         if let Some(exif) = doc.exif_ifd_index() {
-            comment = tiff_entry(&doc.ifds[exif], EXIF_TAG_USER_COMMENT)
-                .and_then(tiff_user_comment_value);
+            comment = tiff_first_value(
+                &doc.ifds[exif],
+                EXIF_TAG_USER_COMMENT,
+                tiff_user_comment_value,
+            );
         }
     }
     let mut fields = Vec::new();
@@ -7334,7 +7364,15 @@ fn pdf_xmp_state(data: &[u8], trailer: &PdfTrailer) -> PdfXmpState {
             let text = String::from_utf8_lossy(&bytes)
                 .trim_start_matches('\u{FEFF}')
                 .to_string();
-            let fields = xmp_parse_fields(&text);
+            let (fields, incomplete) = xmp_parse_fields(&text);
+            if let Some(reason) = incomplete {
+                // Same fail-closed shape as an unreadable
+                // packet: edits/strip refuse rather than
+                // sync against a partial scan.
+                return PdfXmpState::Unreadable(format!(
+                    "XMP packet cannot be scanned completely ({reason})"
+                ));
+            }
             PdfXmpState::Packet(Box::new(PdfXmpPacket {
                 reference,
                 dict,
@@ -7363,30 +7401,59 @@ struct XmlTag {
     attrs: Vec<(String, String, usize, usize)>,
 }
 
-fn xmp_scan_tags(text: &str) -> Vec<XmlTag> {
+/// Scan tags, reporting why the scan is incomplete when it
+/// is (`Some(reason)`): the tag cap reached with more
+/// markup remaining, or an unterminated comment / CDATA /
+/// processing instruction / declaration / tag. Callers that
+/// rewrite or strip must fail closed on an incomplete
+/// scan -- a managed property past the stopping point
+/// would otherwise survive a rewrite that claims to have
+/// replaced or removed it, and a value inserted before an
+/// unterminated comment would be silently lost inside it.
+fn xmp_scan_tags(text: &str) -> (Vec<XmlTag>, Option<&'static str>) {
     let bytes = text.as_bytes();
     let mut tags = Vec::new();
+    let mut incomplete: Option<&'static str> = None;
     let mut i = 0usize;
-    while i < bytes.len() && tags.len() < 65_536 {
+    while i < bytes.len() {
+        if tags.len() >= 65_536 {
+            // Trailing text alone hides no managed element;
+            // any remaining markup might.
+            if bytes[i..].contains(&b'<') {
+                incomplete = Some("more than 65536 tags");
+            }
+            break;
+        }
         if bytes[i] != b'<' {
             i += 1;
             continue;
         }
         let rest = &text[i..];
-        if rest.starts_with("<!--") {
-            i += rest.find("-->").map(|e| e + 3).unwrap_or(rest.len());
-            continue;
-        }
-        if rest.starts_with("<![CDATA[") {
-            i += rest.find("]]>").map(|e| e + 3).unwrap_or(rest.len());
-            continue;
-        }
-        if rest.starts_with("<?") {
-            i += rest.find("?>").map(|e| e + 2).unwrap_or(rest.len());
-            continue;
-        }
-        if rest.starts_with("<!") {
-            i += rest.find('>').map(|e| e + 1).unwrap_or(rest.len());
+        let skipped = if rest.starts_with("<!--") {
+            Some((rest.find("-->").map(|e| e + 3), "unterminated comment"))
+        } else if rest.starts_with("<![CDATA[") {
+            Some((
+                rest.find("]]>").map(|e| e + 3),
+                "unterminated CDATA section",
+            ))
+        } else if rest.starts_with("<?") {
+            Some((
+                rest.find("?>").map(|e| e + 2),
+                "unterminated processing instruction",
+            ))
+        } else if rest.starts_with("<!") {
+            Some((rest.find('>').map(|e| e + 1), "unterminated declaration"))
+        } else {
+            None
+        };
+        if let Some((len, reason)) = skipped {
+            match len {
+                Some(len) => i += len,
+                None => {
+                    incomplete = Some(reason);
+                    break;
+                }
+            }
             continue;
         }
         // Find the closing '>' respecting quoted attribute values.
@@ -7402,6 +7469,7 @@ fn xmp_scan_tags(text: &str) -> Vec<XmlTag> {
             j += 1;
         }
         if j >= bytes.len() {
+            incomplete = Some("unterminated tag");
             break;
         }
         let inner = &text[i + 1..j];
@@ -7478,7 +7546,7 @@ fn xmp_scan_tags(text: &str) -> Vec<XmlTag> {
         });
         i = j + 1;
     }
-    tags
+    (tags, incomplete)
 }
 
 /// xmlns prefix -> namespace URI declarations anywhere in the
@@ -7693,7 +7761,7 @@ fn xmp_clean_value(raw: String) -> Option<String> {
 /// Value of one managed element's inner XML: rdf:Alt/Seq/Bag items
 /// (x-default preferred, creator items joined), else plain text.
 fn xmp_element_value(inner: &str, join_items: bool) -> Option<String> {
-    let tags = xmp_scan_tags(inner);
+    let (tags, _) = xmp_scan_tags(inner);
     let namespaces = xmp_namespaces(&tags);
     let closes = xmp_matching_closes(&tags);
     let mut items: Vec<(Option<String>, String)> = Vec::new();
@@ -7752,8 +7820,12 @@ fn xmp_clean_track(value: Option<String>) -> Option<String> {
     value.parse::<u32>().ok().map(|n| n.to_string())
 }
 
-fn xmp_parse_fields(text: &str) -> PdfXmpFields {
-    let tags = xmp_scan_tags(text);
+/// Managed fields plus the scan-completeness signal from
+/// [`xmp_scan_tags`]: `Some(reason)` means fields past the
+/// stopping point may be missing, so rewrite/strip
+/// callers must refuse instead of trusting the partial set.
+fn xmp_parse_fields(text: &str) -> (PdfXmpFields, Option<&'static str>) {
+    let (tags, incomplete) = xmp_scan_tags(text);
     let namespaces = xmp_namespaces(&tags);
     let closes = xmp_matching_closes(&tags);
     let mut fields = PdfXmpFields::default();
@@ -7835,7 +7907,7 @@ fn xmp_parse_fields(text: &str) -> PdfXmpFields {
             *slot(&mut fields, local) = clean(local, raw);
         }
     }
-    fields
+    (fields, incomplete)
 }
 
 fn xmp_escape_text(value: &str) -> String {
@@ -7998,8 +8070,19 @@ fn xmp_fresh_packet(fields: &PdfXmpFields) -> String {
 
 /// Rewrite a packet's managed properties to `fields`, preserving
 /// every other byte. Non-RDF packets become a fresh valid packet.
-fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields, strip_photoshop_mirrors: bool) -> String {
-    let tags = xmp_scan_tags(text);
+/// `None` when the tag scan is incomplete: excising only the
+/// managed properties the partial scan saw could leave a stale
+/// copy behind (or insert inside an unterminated comment), so
+/// the caller refuses by name instead.
+fn xmp_rewrite_packet(
+    text: &str,
+    fields: &PdfXmpFields,
+    strip_photoshop_mirrors: bool,
+) -> Option<String> {
+    let (tags, incomplete) = xmp_scan_tags(text);
+    if incomplete.is_some() {
+        return None;
+    }
     let namespaces = xmp_namespaces(&tags);
     let closes = xmp_matching_closes(&tags);
     let rdf_qname = tags
@@ -8007,7 +8090,7 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields, strip_photoshop_mirrors
         .find(|tag| !tag.closing && xmp_qname_is(&tag.name, &namespaces, "rdf", XMP_NS_RDF, "RDF"))
         .map(|tag| tag.name.clone());
     let Some(rdf_qname) = rdf_qname else {
-        return xmp_fresh_packet(fields);
+        return Some(xmp_fresh_packet(fields));
     };
     let mut removals: Vec<(usize, usize)> = Vec::new();
     for (idx, tag) in tags.iter().enumerate() {
@@ -8041,9 +8124,9 @@ fn xmp_rewrite_packet(text: &str, fields: &PdfXmpFields, strip_photoshop_mirrors
     match cleaned.rfind(&closing) {
         Some(at) => {
             cleaned.insert_str(at, &xmp_description(fields));
-            cleaned
+            Some(cleaned)
         }
-        None => xmp_fresh_packet(fields),
+        None => Some(xmp_fresh_packet(fields)),
     }
 }
 
@@ -8089,18 +8172,62 @@ fn xmp_year_value(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether an ISO stamp's time-of-day, when present, is a
+/// real time. A stamp like `2024-02-29T25:99:99Z` has a
+/// real date but an impossible time; preserving it
+/// verbatim across sync edits would keep writing a stamp
+/// no reader can parse, so preservation requires a
+/// plausible `Thh[:mm[:ss]]` (zone suffix unchecked).
+fn xmp_stamp_time_plausible(stamp: &str) -> bool {
+    let b = stamp.as_bytes();
+    if b.len() == 10 {
+        return true; // date only, nothing to check
+    }
+    if b.get(10) != Some(&b'T') {
+        return false;
+    }
+    let part = |from: usize| -> Option<u32> {
+        let s = stamp.get(from..from + 2)?;
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    let Some(hour) = part(11).filter(|h| *h < 24) else {
+        return false;
+    };
+    let _ = hour;
+    if b.get(13) == Some(&b':') {
+        if part(14).filter(|m| *m < 60).is_none() {
+            return false;
+        }
+        if b.get(16) == Some(&b':') && part(17).filter(|s| *s < 60).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Details fields from an XMP packet (WebP `XMP ` chunk / GIF
 /// application extension): dc:title (photoshop:Headline
 /// fallback), dc:creator, dc:description, xmp:CreateDate
 /// (xmpDM:releaseDate / photoshop:DateCreated fallbacks) and
 /// the xmpDM album/trackNumber/genre/composer set. `None`
-/// when the packet is not UTF-8 or past the size cap.
+/// when the packet is not UTF-8, past the size cap, or
+/// cannot be scanned completely (tag cap / unterminated
+/// comment, CDATA, processing instruction or tag).
 pub(crate) fn xmp_packet_fields(packet: &[u8]) -> Option<Vec<(TagField, String)>> {
     if packet.len() > MAX_XMP_PACKET_BYTES {
         return None;
     }
     let text = std::str::from_utf8(packet).ok()?;
-    let parsed = xmp_parse_fields(text);
+    let (parsed, incomplete) = xmp_parse_fields(text);
+    if incomplete.is_some() {
+        // Partial fields would let a comments strip claim a
+        // description past the stopping point is gone.
+        return None;
+    }
     // Headline/DateCreated arrive from the same budgeted
     // parse as every other field (see XMP_MANAGED).
     let title = parsed.title.or(parsed.photoshop_headline);
@@ -8196,7 +8323,13 @@ pub(crate) fn xmp_packet_rewrite(
                     "{format} XMP packet is not UTF-8; refusing to rewrite it"
                 ))
             })?;
-            let current = xmp_parse_fields(text);
+            let (current, incomplete) = xmp_parse_fields(text);
+            if let Some(reason) = incomplete {
+                return Err(PropertiesError::Unsupported(format!(
+                    "{format} XMP packet cannot be scanned completely ({reason}); \
+                     refusing to rewrite it"
+                )));
+            }
             desired.keywords = current.keywords;
             // Preserve the full existing stamp (time of day,
             // zone) when Year is unedited and the stamp
@@ -8217,6 +8350,7 @@ pub(crate) fn xmp_packet_rewrite(
                 // (Feb 30) degrades to the desired year-only
                 // form instead of being written back verbatim.
                 (stamp_year.len() == 10
+                    && xmp_stamp_time_plausible(stamp)
                     && (stamp_year == *desired_year
                         || stamp_year
                             .strip_prefix(desired_year.as_str())
@@ -8236,7 +8370,14 @@ pub(crate) fn xmp_packet_rewrite(
                 desired.dm_release_date = preserve_stamp(&current.dm_release_date)
                     .or_else(|| desired.create_date.clone());
             }
-            xmp_rewrite_packet(text, &desired, true)
+            // Completeness was checked above, so the
+            // rewrite cannot decline; map it anyway rather
+            // than unwrap.
+            xmp_rewrite_packet(text, &desired, true).ok_or_else(|| {
+                PropertiesError::Unsupported(format!(
+                    "{format} XMP packet cannot be scanned completely; refusing to rewrite it"
+                ))
+            })?
         }
     };
     if packet.len() > MAX_XMP_PACKET_BYTES {
@@ -8345,7 +8486,13 @@ fn pdf_xmp_sync_objects(
         PdfXmpState::Packet(packet) => (
             // PDF keeps photoshop mirrors: its reader has no
             // photoshop fallback, so they are unmanaged data.
-            xmp_rewrite_packet(&packet.text, fields, false),
+            // pdf_xmp_state already refused incomplete
+            // scans as Unreadable; decline to sync if one
+            // somehow reaches here.
+            match xmp_rewrite_packet(&packet.text, fields, false) {
+                Some(text) => text,
+                None => return Ok(None),
+            },
             if packet.reference.1 < 65_535 {
                 (packet.reference.0, packet.reference.1 + 1)
             } else {
@@ -9179,6 +9326,10 @@ mod tests {
         assert!(validate_tag_value(TagField::Year, "1999").is_ok());
         assert!(validate_tag_value(TagField::Year, "1999-05-01").is_ok());
         assert!(validate_tag_value(TagField::Year, "99").is_err());
+        // Multibyte Year: named error, not a char-boundary
+        // panic slicing value[..4] (two euro signs = 6 bytes).
+        let err = validate_tag_value(TagField::Year, "\u{20ac}\u{20ac}").unwrap_err();
+        assert!(err.to_string().contains("4-digit year"), "{err}");
         assert!(validate_tag_value(TagField::Track, "3").is_ok());
         assert!(validate_tag_value(TagField::Track, "3/12").is_ok());
         assert!(validate_tag_value(TagField::Track, "three").is_err());
@@ -13850,9 +14001,9 @@ mod tests {
             title: Some("New".to_string()),
             ..PdfXmpFields::default()
         };
-        let pdf = xmp_rewrite_packet(packet, &fields, false);
+        let pdf = xmp_rewrite_packet(packet, &fields, false).unwrap();
         assert!(pdf.contains("Keep Or Drop"), "{pdf}");
-        let webp = xmp_rewrite_packet(packet, &fields, true);
+        let webp = xmp_rewrite_packet(packet, &fields, true).unwrap();
         assert!(!webp.contains("Keep Or Drop"), "{webp}");
 
         // A desired value past the tag cap refuses by name
@@ -13915,7 +14066,8 @@ mod tests {
     fn chief0541_xmp_namespaces_first_wins_and_matching_closes() {
         // Matching-close stack: nested same-name, unmatched
         // close ignored, self-closing never matches.
-        let tags = xmp_scan_tags("<a><a></a></b><a/>");
+        let (tags, incomplete) = xmp_scan_tags("<a><a></a></b><a/>");
+        assert_eq!(incomplete, None);
         assert_eq!(
             xmp_matching_closes(&tags),
             vec![None, Some(2), None, None, None]
@@ -13934,7 +14086,8 @@ mod tests {
         packet.push_str(
             "></dc:title><dc:title>Real</dc:title>             <dc:description>outer<dc:description>inner</dc:description>tail</dc:description>             <rdf:Description xmlns:dc=\"urn:wrong\">             <dc:creator><rdf:Seq><rdf:li>Ann</rdf:li><rdf:li>Bob</rdf:li></rdf:Seq></dc:creator>             </rdf:Description></rdf:RDF>",
         );
-        let fields = xmp_parse_fields(&packet);
+        let (fields, incomplete) = xmp_parse_fields(&packet);
+        assert_eq!(incomplete, None);
         assert_eq!(fields.title.as_deref(), Some("Real"));
         assert_eq!(fields.description.as_deref(), Some("outerinnertail"));
         assert_eq!(fields.creator.as_deref(), Some("Ann, Bob"));
@@ -13952,7 +14105,8 @@ mod tests {
                 ..PdfXmpFields::default()
             },
             false,
-        );
+        )
+        .unwrap();
         assert!(rewritten.contains("KeepMe"), "{rewritten}");
         assert!(rewritten.contains("New"), "{rewritten}");
         assert!(!rewritten.contains("<dc:title>KeepMe"), "{rewritten}");
@@ -13991,26 +14145,29 @@ mod tests {
         // covers the rest (raw value empty), no quadratic
         // rescan of the remaining packet per repeat.
         let packet = "<dc:title>".repeat(50_000);
-        assert_eq!(xmp_parse_fields(&packet).title, None);
+        assert_eq!(xmp_parse_fields(&packet).0.title, None);
         // Closed-but-empty nesting is the same shape.
         let packet = "<dc:title>".repeat(20_000) + &"</dc:title>".repeat(20_000);
-        assert_eq!(xmp_parse_fields(&packet).title, None);
+        assert_eq!(xmp_parse_fields(&packet).0.title, None);
         // Attribute forms inside a covered span still run.
         let packet = "<dc:title><rdf:Description dc:title=\"Attr\"/></dc:title>";
-        assert_eq!(xmp_parse_fields(packet).title.as_deref(), Some("Attr"));
+        assert_eq!(xmp_parse_fields(packet).0.title.as_deref(), Some("Attr"));
         // An entity split across the nested boundary decodes
         // to whitespace outside but leaves literal text inside:
         // the covered-span skip must not hide the inner value.
         let packet = "<dc:title>&#32<dc:title>;</dc:title></dc:title>";
-        assert_eq!(xmp_parse_fields(packet).title.as_deref(), Some(";"));
+        assert_eq!(xmp_parse_fields(packet).0.title.as_deref(), Some(";"));
         // trackNumber present-but-invalid outside, valid inside.
         let packet =
             "<xmpDM:trackNumber>x<xmpDM:trackNumber>5</xmpDM:trackNumber></xmpDM:trackNumber>";
-        assert_eq!(xmp_parse_fields(packet).track_number.as_deref(), Some("5"));
+        assert_eq!(
+            xmp_parse_fields(packet).0.track_number.as_deref(),
+            Some("5")
+        );
         // Repeated invalid unclosed trackNumbers hit the work
         // cap instead of rescanning the tail per repeat.
         let packet = "<xmpDM:trackNumber>x".repeat(20_000);
-        assert_eq!(xmp_parse_fields(&packet).track_number, None);
+        assert_eq!(xmp_parse_fields(&packet).0.track_number, None);
         // Entity decoding with no ';' anywhere stays linear
         // and verbatim; real entities still decode.
         let amps = "&".repeat(100_000);

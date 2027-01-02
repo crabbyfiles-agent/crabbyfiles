@@ -1038,7 +1038,9 @@ fn gif_walk_subblocks(
         let end = pos.checked_add(len).filter(|end| *end <= data.len())?;
         let mut from = pos;
         if !collecting {
-            while from < end && matches!(data[from], 0 | b' ' | b'\t' | b'\r' | b'\n') {
+            while from < end
+                && (data[from] == 0 || data[from].is_ascii_whitespace() || data[from] == 0x0B)
+            {
                 from += 1;
             }
             collecting = from < end;
@@ -1470,11 +1472,20 @@ pub(crate) fn edit_gif(data: &[u8], edits: &[TagEdit]) -> PropertiesResult<Vec<u
         // rather than sync one and leave a stale secret in
         // the other. Editing/removing Comment collapses
         // them, and comments strip removes every copy.
+        // Compare the full collected text, not the
+        // 4096-char display value: duplicates differing
+        // only past that cap still disagree.
         let mut values = gif
             .blocks
             .iter()
             .filter(|b| b.is_comment())
-            .filter_map(|b| b.comment.as_deref().and_then(gif_comment_value));
+            .filter_map(|b| {
+                b.comment.as_deref().and_then(|payload| {
+                    let text = String::from_utf8_lossy(payload);
+                    let text = text.trim_matches('\0').trim();
+                    (!text.is_empty()).then(|| text.to_string())
+                })
+            });
         if let Some(first) = values.next() {
             if values.any(|v| v != first) {
                 return Err(unsupported(
@@ -1631,8 +1642,9 @@ pub(crate) fn strip_gif(
             Some(fields) => fields.iter().any(|(f, _)| *f == TagField::Comment),
             None => {
                 return Err(unsupported(
-                    "GIF comments strip cannot check the XMP extension (not UTF-8 or \
-                     oversized); strip EXIF or all tags to remove it",
+                    "GIF comments strip cannot check the XMP extension (not UTF-8, \
+                     oversized, or cannot be scanned completely); strip EXIF or all \
+                     tags to remove it",
                 ));
             }
         },
@@ -3040,5 +3052,331 @@ mod tests {
             read_webp_tags(&again).unwrap().get(TagField::Title),
             Some("U")
         );
+    }
+    #[test]
+    fn incomplete_xmp_scan_refuses_edit_and_strip_both_formats() {
+        // A packet the tag scan cannot finish -- tag cap
+        // reached with managed properties past it, or an
+        // unterminated comment swallowing them -- must fail
+        // closed: edits refuse by name instead of silently
+        // losing the value, and comments strip refuses
+        // instead of claiming a surviving description gone.
+        let mut capped = "<a/>".repeat(70_000);
+        capped.push_str(
+            "<dc:title><rdf:Alt><rdf:li>OldSecret</rdf:li></rdf:Alt></dc:title>\
+             <dc:description><rdf:Alt><rdf:li>secret-desc</rdf:li></rdf:Alt></dc:description>",
+        );
+        let shapes = [
+            packet_with(&capped),
+            packet_with(
+                "<dc:title><rdf:Alt><rdf:li>Old</rdf:li></rdf:Alt></dc:title>\
+                 <!-- unclosed \
+                 <dc:description><rdf:Alt><rdf:li>secret-desc</rdf:li></rdf:Alt></dc:description>",
+            ),
+            packet_with(
+                "<![CDATA[unclosed \
+                 <dc:description><rdf:Alt><rdf:li>secret-desc</rdf:li></rdf:Alt></dc:description>",
+            ),
+        ];
+        for packet in &shapes {
+            assert!(xmp_packet_fields(packet).is_none());
+            // GIF: edit and comments strip both refuse.
+            let mut gif = gif_header(b"GIF89a");
+            gif.extend_from_slice(&gif_xmp_ext(packet));
+            gif.extend_from_slice(&gif_image(&[0x44, 0x01]));
+            gif.push(0x3B);
+            let err = edit_gif(&gif, &[set(TagField::Title, "New")]).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot be scanned completely"),
+                "{err}"
+            );
+            let mut removed = Vec::new();
+            let err = strip_gif(
+                &gif,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("cannot check the XMP extension"),
+                "{err}"
+            );
+            assert!(removed.is_empty());
+            // WebP: same refusals.
+            let webp_file = webp(&[
+                chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+                chunk(b"VP8 ", &vp8_body(320, 240)),
+                chunk(b"XMP ", packet),
+            ]);
+            let err = edit_webp(&webp_file, &[set(TagField::Title, "New")]).unwrap_err();
+            assert!(
+                err.to_string().contains("cannot be scanned completely"),
+                "{err}"
+            );
+            let mut removed = Vec::new();
+            let err = strip_webp(
+                &webp_file,
+                StripOptions {
+                    comments: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("cannot be scanned completely"),
+                "{err}"
+            );
+            assert!(removed.is_empty());
+            // Container strip still removes the packet whole.
+            let mut removed = Vec::new();
+            let stripped = strip_webp(
+                &webp_file,
+                StripOptions {
+                    exif: true,
+                    ..Default::default()
+                },
+                &mut removed,
+            )
+            .unwrap();
+            assert!(!stripped
+                .windows(b"secret-desc".len())
+                .any(|w| w == b"secret-desc"));
+        }
+    }
+
+    /// Hand-built little-endian TIFF with duplicate managed
+    /// entries: IFD0 entries plus an optional Exif sub-IFD.
+    fn tiff_with_duplicates(ifd0: &[(u16, u16, Vec<u8>)], exif: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let ifd_len = |n: usize| 2 + 12 * n + 4;
+        let ifd0_count = ifd0.len() + usize::from(!exif.is_empty());
+        let data_start = 8 + ifd_len(ifd0_count);
+        let overflow: usize = ifd0
+            .iter()
+            .map(|(_, _, v)| {
+                if v.len() > 4 {
+                    v.len() + (v.len() % 2)
+                } else {
+                    0
+                }
+            })
+            .sum();
+        let exif_at = data_start + overflow;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II*\0");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        let write_ifd = |out: &mut Vec<u8>,
+                         entries: &[(u16, u16, Vec<u8>)],
+                         extra: Option<(u16, u32)>,
+                         data_at: usize| {
+            let count = entries.len() + usize::from(extra.is_some());
+            out.extend_from_slice(&(count as u16).to_le_bytes());
+            let mut cursor = data_at;
+            let mut blobs: Vec<u8> = Vec::new();
+            for (tag, ty, value) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&ty.to_le_bytes());
+                out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                if value.len() <= 4 {
+                    let mut inline = value.clone();
+                    inline.resize(4, 0);
+                    out.extend_from_slice(&inline);
+                } else {
+                    out.extend_from_slice(&(cursor as u32).to_le_bytes());
+                    cursor += value.len() + (value.len() % 2);
+                    blobs.extend_from_slice(value);
+                    if value.len() % 2 == 1 {
+                        blobs.push(0);
+                    }
+                }
+            }
+            if let Some((tag, target)) = extra {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&4u16.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&target.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&blobs);
+        };
+        write_ifd(
+            &mut out,
+            ifd0,
+            (!exif.is_empty()).then_some((0x8769, exif_at as u32)),
+            data_start,
+        );
+        if !exif.is_empty() {
+            let exif_data_at = exif_at + ifd_len(exif.len());
+            write_ifd(&mut out, exif, None, exif_data_at);
+        }
+        out
+    }
+
+    fn xp_bytes(text: &str) -> Vec<u8> {
+        let mut out: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn duplicate_managed_exif_entries_do_not_shadow_strip() {
+        // First XPComment empty, second carrying the secret,
+        // plus an XMP description: read surfaces the secret
+        // and comments strip really removes every copy.
+        let exif = tiff_with_duplicates(
+            &[
+                (0x9C9C, 1, vec![0, 0]),
+                (0x9C9C, 1, xp_bytes("exif-secret")),
+            ],
+            &[],
+        );
+        let packet = packet_with(
+            "<dc:description><rdf:Alt><rdf:li>xmp-secret</rdf:li></rdf:Alt></dc:description>",
+        );
+        let original = webp(&[
+            chunk(
+                b"VP8X",
+                &vp8x_body(VP8X_FLAG_EXIF | VP8X_FLAG_XMP, 320, 240),
+            ),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"EXIF", &exif),
+            chunk(b"XMP ", &packet),
+        ]);
+        assert_eq!(
+            read_webp_tags(&original).unwrap().get(TagField::Comment),
+            Some("exif-secret")
+        );
+        let mut removed = Vec::new();
+        let stripped = strip_webp(
+            &original,
+            StripOptions {
+                comments: true,
+                ..Default::default()
+            },
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(
+            !stripped
+                .windows(xp_bytes("exif-secret").len())
+                .any(|w| w == xp_bytes("exif-secret")),
+            "duplicate XPComment survived comments strip"
+        );
+        assert!(!stripped
+            .windows(b"xmp-secret".len())
+            .any(|w| w == b"xmp-secret"));
+        assert_eq!(
+            read_webp_tags(&stripped).unwrap().get(TagField::Comment),
+            None
+        );
+
+        // Same class across the other managed tags: first
+        // copy empty/unparseable, second copy real.
+        let fields = exif_tiff_fields(&tiff_with_duplicates(
+            &[
+                (0x9C9B, 1, vec![0, 0]), // XPTitle empty
+                (0x9C9B, 1, xp_bytes("Dup Title")),
+                (0x010E, 2, b"\0".to_vec()), // ImageDescription empty
+                (0x010E, 2, b"Legacy Title\0".to_vec()),
+                (0x9C9D, 1, vec![0, 0]), // XPAuthor empty
+                (0x9C9D, 1, xp_bytes("Dup Artist")),
+                (0x013B, 2, b"\0".to_vec()), // Artist empty
+                (0x013B, 2, b"Legacy Artist\0".to_vec()),
+            ],
+            &[
+                (0x9286, 7, b"ASCII\0\0\0\0".to_vec()), // UserComment empty
+                (0x9286, 7, b"ASCII\0\0\0dup user comment\0".to_vec()),
+                (0x9003, 2, b"0000:00:00 00:00:00\0".to_vec()),
+                (0x9003, 2, b"2020:03:04 01:02:03\0".to_vec()),
+            ],
+        ))
+        .unwrap();
+        assert!(fields.contains(&(TagField::Title, "Dup Title".to_string())));
+        assert!(fields.contains(&(TagField::Artist, "Dup Artist".to_string())));
+        assert!(fields.contains(&(TagField::Comment, "dup user comment".to_string())));
+        assert!(fields.contains(&(TagField::Year, "2020-03-04".to_string())));
+        // CreateDate duplicates when DateTimeOriginal absent,
+        // and the legacy ASCII fallbacks behind empty XP
+        // copies.
+        let fields = exif_tiff_fields(&tiff_with_duplicates(
+            &[
+                (0x9C9B, 1, vec![0, 0]),
+                (0x010E, 2, b"\0".to_vec()),
+                (0x010E, 2, b"Legacy Title\0".to_vec()),
+                (0x9C9D, 1, vec![0, 0]),
+                (0x013B, 2, b"Legacy Artist\0".to_vec()),
+            ],
+            &[
+                (0x9004, 2, b"\0".to_vec()),
+                (0x9004, 2, b"2018:06:07 08:09:10\0".to_vec()),
+            ],
+        ))
+        .unwrap();
+        assert!(fields.contains(&(TagField::Title, "Legacy Title".to_string())));
+        assert!(fields.contains(&(TagField::Artist, "Legacy Artist".to_string())));
+        assert!(fields.contains(&(TagField::Year, "2018-06-07".to_string())));
+    }
+
+    #[test]
+    fn gif_filler_ascii_whitespace_and_duplicate_comment_tail() {
+        // Vertical-tab / form-feed filler cannot shield a
+        // comment from the bounded collect either.
+        let mut comment = vec![0x0Bu8; 50_000];
+        comment.extend_from_slice(&[0x0C; 50_000]);
+        comment.extend_from_slice(b"hello filler");
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_comment_ext(&comment));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        assert_eq!(
+            read_gif_tags(&original).unwrap().get(TagField::Comment),
+            Some("hello filler")
+        );
+
+        // Duplicate comments differing only past the
+        // 4096-char display cap still disagree on an
+        // unrelated edit.
+        let first = "c".repeat(5000);
+        let mut second = "c".repeat(4999);
+        second.push('d');
+        let mut original = gif_header(b"GIF89a");
+        original.extend_from_slice(&gif_comment_ext(first.as_bytes()));
+        original.extend_from_slice(&gif_comment_ext(second.as_bytes()));
+        original.extend_from_slice(&gif_image(&[0x44, 0x01]));
+        original.push(0x3B);
+        let err = edit_gif(&original, &[set(TagField::Title, "T")]).unwrap_err();
+        assert!(err.to_string().contains("disagree"), "{err}");
+    }
+
+    #[test]
+    fn impossible_time_create_date_not_preserved() {
+        // Real date, impossible time: an unrelated sync edit
+        // degrades the stamp to the date instead of writing
+        // the impossible time back verbatim.
+        let packet = packet_with(
+            "<dc:title><rdf:Alt><rdf:li>Stamped</rdf:li></rdf:Alt></dc:title>\
+             <xmp:CreateDate>2024-02-29T25:99:99Z</xmp:CreateDate>",
+        );
+        let original = webp(&[
+            chunk(b"VP8X", &vp8x_body(VP8X_FLAG_XMP, 320, 240)),
+            chunk(b"VP8 ", &vp8_body(320, 240)),
+            chunk(b"XMP ", &packet),
+        ]);
+        let edited = edit_webp(&original, &[set(TagField::Artist, "Ada")]).unwrap();
+        let parsed = parse_webp(&edited, true).unwrap();
+        let body = String::from_utf8_lossy(
+            &parsed
+                .chunks
+                .iter()
+                .find(|c| &c.id == b"XMP ")
+                .unwrap()
+                .body,
+        );
+        assert!(body.contains("2024-02-29"), "{body}");
+        assert!(!body.contains("25:99:99"), "{body}");
     }
 }
