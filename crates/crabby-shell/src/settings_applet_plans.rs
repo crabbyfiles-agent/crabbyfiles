@@ -720,6 +720,65 @@ fn is_encoded_sentinel(c: char) -> bool {
 /// callers return the original text untouched when nothing
 /// credential-shaped is found, so benign text stays exact.
 fn decode_judgement(text: &str) -> String {
+    // An encoded separator in credential position fails
+    // closed whatever character it decodes to: decoding a
+    // named/numeric entity (or percent/backslash/fullwidth
+    // spelling) to a punctuation mark outside the glued
+    // set (`password&#42;hunter`, `password&hyphen;hunter`)
+    // must not launder it into a shield, so it judges as
+    // a glued separator between the key/marker and its
+    // value. Topic/flag twins (`password&ast;policy`,
+    // `require-password&ast;true`) keep their prose
+    // judgement, and benign bearers stay exact.
+    fn credential_position(out: &str) -> bool {
+        let before: String = out
+            .chars()
+            .rev()
+            .take(128)
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        !before.is_empty()
+            && (credential_key(&before)
+                || matches!(folded_word(&before).as_str(), "bearer" | "basic"))
+    }
+    fn judged_char(out: &str, c: char) -> char {
+        if c.is_alphanumeric()
+            || matches!(
+                c,
+                ' ' | '='
+                    | ':'
+                    | '+'
+                    | '@'
+                    | '#'
+                    | '|'
+                    | '~'
+                    | '\\'
+                    | '$'
+                    | '!'
+                    | '&'
+                    | '%'
+                    | '"'
+                    | '\''
+                    | ')'
+                    | ','
+                    | '/'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '?'
+                    | ']'
+                    | '}'
+            )
+            || !credential_position(out)
+        {
+            encoded_sentinel(c)
+        } else {
+            '~'
+        }
+    }
     fn decode_pass(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         let mut i = 0;
@@ -737,7 +796,7 @@ fn decode_judgement(text: &str) -> String {
                         continue;
                     }
                     if (0x20..0x7f).contains(&byte) {
-                        out.push(encoded_sentinel(byte as char));
+                        out.push(judged_char(&out, byte as char));
                         i += 3;
                         continue;
                     }
@@ -753,7 +812,7 @@ fn decode_judgement(text: &str) -> String {
                     .rev()
                     .collect();
                 if credential_key(&before) {
-                    out.push('=');
+                    out.push('~');
                 } else {
                     out.push('%');
                 }
@@ -808,7 +867,7 @@ fn decode_judgement(text: &str) -> String {
                         if is_joiner_char(decoded) {
                             out.push(JOINER_SENTINEL);
                         } else {
-                            out.push(encoded_sentinel(decoded));
+                            out.push(judged_char(&out, decoded));
                         }
                         i += semi + 1;
                         continue;
@@ -835,7 +894,7 @@ fn decode_judgement(text: &str) -> String {
                         if credential_key(&before)
                             || matches!(folded_word(&before).as_str(), "bearer" | "basic")
                         {
-                            out.push('=');
+                            out.push('~');
                             i += semi + 1;
                             continue;
                         }
@@ -868,7 +927,7 @@ fn decode_judgement(text: &str) -> String {
                             continue;
                         }
                         if !is_combining_mark(decoded) {
-                            out.push(encoded_sentinel(decoded));
+                            out.push(judged_char(&out, decoded));
                             i += width;
                             continue;
                         }
@@ -891,7 +950,8 @@ fn decode_judgement(text: &str) -> String {
                     continue;
                 }
                 if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
-                    out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c));
+                    let folded = char::from_u32(c as u32 - 0xfee0).unwrap_or(c);
+                    out.push(judged_char(&out, folded));
                     i += c.len_utf8();
                     continue;
                 }
@@ -4902,6 +4962,37 @@ mod hardening_tests {
         }
         assert_eq!(bounded_echo("passage&excl;west"), "passage&excl;west");
         assert!(!contains_credential_material("passage&excl;west"));
+        // An entity in credential position fails closed
+        // whatever character it decodes to: decoding must
+        // not launder a separator outside the glued set
+        // into a shield. Short and cap-straddling, named,
+        // numeric, and percent spellings, key and marker.
+        for entity in [
+            "&ast;", "&quest;", "&Hat;", "&grave;", "&semi;", "&lpar;", "&rpar;", "&lsqb;",
+            "&rsqb;", "&lcub;", "&rcub;", "&period;", "&comma;", "&sol;", "&apos;", "&quot;",
+            "&lt;", "&gt;", "&hyphen;", "&lowbar;", "&#42;", "&#47;", "&#39;", "%2A", "%2F", "%5E",
+        ] {
+            for shape in [
+                format!("password{entity}hunter2zz"),
+                format!("bearer{entity}hunter2zz"),
+                format!("token{entity}hunter2zz{}", "x".repeat(2000)),
+            ] {
+                assert!(!bounded_echo(&shape).contains("hunter"), "{shape:.60}");
+                assert!(contains_credential_material(&shape), "{shape:.60}");
+            }
+        }
+        let long_joiner = format!("token\u{200b}hunter2zz{}", "x".repeat(2000));
+        assert!(!bounded_echo(&long_joiner).contains("hunter"));
+        assert!(contains_credential_material(&long_joiner));
+        for benign in [
+            "passage&ast;west",
+            "keyboard&sol;layout",
+            "password&ast;policy",
+            "require-password&ast;true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!contains_credential_material(benign), "{benign:?}");
+        }
         // A marker/key split by joiner material alone joins.
         for shape in [
             "bea\u{200b}rer hunter2zz",

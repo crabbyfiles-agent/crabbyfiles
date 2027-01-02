@@ -709,6 +709,42 @@ fn decode_encoded_joiners(text: &str) -> String {
         }
         Some(value)
     }
+    // An encoded separator in credential position fails
+    // closed whatever character it decodes to: decoding a
+    // named/numeric entity (or percent/backslash/fullwidth
+    // spelling) to a punctuation mark outside the glued
+    // set (`password&sol;hunter`, `password&#42;hunter`)
+    // must not launder it into a shield, so it judges as
+    // a glued separator between the key/marker and its
+    // value. Topic/flag twins (`password&ast;policy`,
+    // `require-password&ast;true`) keep their prose
+    // judgement, and benign bearers stay exact.
+    fn credential_position(out: &str) -> bool {
+        let before: String = out
+            .chars()
+            .rev()
+            .take(128)
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        !before.is_empty() && (credential_key(&before) || cred_marker(&before))
+    }
+    fn judged_char(out: &str, c: char) -> char {
+        if c.is_alphanumeric()
+            || c == JOINER_SENTINEL
+            || matches!(
+                c,
+                ' ' | '=' | ':' | '+' | '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%'
+            )
+            || !credential_position(out)
+        {
+            c
+        } else {
+            '~'
+        }
+    }
     fn pass(text: &str) -> (String, bool) {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
@@ -728,14 +764,14 @@ fn decode_encoded_joiners(text: &str) -> String {
                 _ => None,
             };
             if let Some(folded) = folded_sep {
-                out.push(folded);
+                out.push(judged_char(&out, folded));
                 i += c.len_utf8();
                 changed = true;
                 continue;
             }
             if rest.starts_with('%') && i + 3 <= bytes.len() {
                 if let Some(decoded) = hex_val(&bytes[i + 1..i + 3]).and_then(printable) {
-                    out.push(decoded);
+                    out.push(judged_char(&out, decoded));
                     i += 3;
                     changed = true;
                     continue;
@@ -768,7 +804,7 @@ fn decode_encoded_joiners(text: &str) -> String {
                         if rest[consumed..].starts_with(';') {
                             consumed += 1;
                         }
-                        out.push(decoded);
+                        out.push(judged_char(&out, decoded));
                         i += consumed;
                         changed = true;
                         continue;
@@ -806,7 +842,7 @@ fn decode_encoded_joiners(text: &str) -> String {
                 };
                 if !name.is_empty() && rest[1 + name.len()..].starts_with(';') {
                     if let Some(decoded) = named {
-                        out.push(decoded);
+                        out.push(judged_char(&out, decoded));
                         i += 1 + name.len() + 1;
                         changed = true;
                         continue;
@@ -824,7 +860,7 @@ fn decode_encoded_joiners(text: &str) -> String {
                         .rev()
                         .collect();
                     if credential_key(&before) || cred_marker(&before) {
-                        out.push('=');
+                        out.push('~');
                         i += 1 + name.len() + 1;
                         changed = true;
                         continue;
@@ -836,7 +872,7 @@ fn decode_encoded_joiners(text: &str) -> String {
                 if i + 2 + width <= bytes.len() {
                     if let Some(decoded) = hex_val(&bytes[i + 2..i + 2 + width]).and_then(printable)
                     {
-                        out.push(decoded);
+                        out.push(judged_char(&out, decoded));
                         i += 2 + width;
                         changed = true;
                         continue;
@@ -1206,7 +1242,14 @@ fn redact_credentials_window(original: &str, truncated: bool) -> String {
                     .find(|(idx, c)| *idx > 0 && matches!(c, '@' | '$' | '!'))
                     .map(|(idx, _)| &next_word[..idx])
                     .unwrap_or(next_word);
-                let next_folded = fold_token(next_segment, 48).unwrap_or_default();
+                // An over-cap following word folds to
+                // nothing; joining on the empty fold would
+                // swallow a long value whole as if it
+                // completed the key (`token<joiner>` plus a
+                // long secret), so it never joins.
+                let Some(next_folded) = fold_token(next_segment, 48) else {
+                    break;
+                };
                 let candidate = format!("{joined}{next_folded}");
                 // A material word completes a split key only
                 // over a known stem fragment (api key, master
@@ -4867,6 +4910,45 @@ mod hardening_tests {
         }
         assert_eq!(bounded_echo("passage&excl;west"), "passage&excl;west");
         assert!(!has_credential_material("passage&excl;west"));
+        // An entity in credential position fails closed
+        // whatever character it decodes to: decoding must
+        // not launder a separator outside the glued set
+        // into a shield. Short and cap-straddling, named,
+        // numeric, and percent spellings, key and marker.
+        for entity in [
+            "&ast;", "&quest;", "&Hat;", "&grave;", "&semi;", "&lpar;", "&rpar;", "&lsqb;",
+            "&rsqb;", "&lcub;", "&rcub;", "&period;", "&comma;", "&sol;", "&apos;", "&quot;",
+            "&lt;", "&gt;", "&hyphen;", "&lowbar;", "&#42;", "&#47;", "&#39;", "%2A", "%2F", "%5E",
+        ] {
+            for shape in [
+                format!("password{entity}hunter2zz"),
+                format!("bearer{entity}hunter2zz"),
+                format!("token{entity}hunter2zz{}", "x".repeat(2000)),
+            ] {
+                assert!(
+                    !bounded_echo(&shape).contains("hunter"),
+                    "{shape:.60} -> {}",
+                    bounded_echo(&shape)
+                );
+                assert!(has_credential_material(&shape), "{shape:.60}");
+                assert!(
+                    !format!("{:?}", voice(&shape)).contains("hunter"),
+                    "{shape:.60}"
+                );
+            }
+        }
+        let long_joiner = format!("token\u{200b}hunter2zz{}", "x".repeat(2000));
+        assert!(!bounded_echo(&long_joiner).contains("hunter"));
+        assert!(has_credential_material(&long_joiner));
+        for benign in [
+            "passage&ast;west",
+            "keyboard&sol;layout",
+            "password&ast;policy",
+            "require-password&ast;true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!has_credential_material(benign), "{benign:?}");
+        }
         for benign in ["keyboard\u{00a0}author", "password\u{00a0}policy"] {
             assert!(!has_credential_material(benign), "{benign:?}");
         }

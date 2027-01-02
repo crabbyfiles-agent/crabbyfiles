@@ -1341,6 +1341,44 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
             _ => None,
         }
     }
+    // An encoded separator in credential position fails
+    // closed whatever character it decodes to: decoding a
+    // named/numeric entity (or percent/backslash/fullwidth
+    // spelling) to a punctuation mark outside the glued
+    // set (`password&ast;hunter`, `password&sol;hunter`)
+    // must not launder it into a shield, so it judges as
+    // a glued separator between the key/marker and its
+    // value. Topic/flag twins (`password&ast;policy`,
+    // `require-password&ast;true`) keep their prose
+    // judgement, and benign bearers stay exact.
+    fn credential_position(out: &str) -> bool {
+        let before: String = out
+            .chars()
+            .rev()
+            .take(128)
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        !before.is_empty()
+            && (credential_name(&before)
+                || matches!(key_segments(&before).concat().as_str(), "bearer" | "basic"))
+    }
+    fn judged_char(out: &str, c: char) -> char {
+        if c.is_alphanumeric()
+            || c == JOINER_SENTINEL
+            || matches!(
+                c,
+                ' ' | '=' | ':' | '+' | '@' | '#' | '|' | '~' | '\\' | '$' | '!' | '&' | '%'
+            )
+            || !credential_position(out)
+        {
+            c
+        } else {
+            '~'
+        }
+    }
     fn pass(text: &str, drop_malformed: bool) -> (String, bool) {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
@@ -1353,11 +1391,12 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
             // their ASCII twins (letters included, so a
             // fullwidth key judges like its ASCII twin).
             if ('\u{ff01}'..='\u{ff5e}').contains(&first) || first == '\u{3000}' {
-                out.push(if first == '\u{3000}' {
+                let folded = if first == '\u{3000}' {
                     JOINER_SENTINEL
                 } else {
                     char::from_u32(first as u32 - 0xfee0).unwrap_or(first)
-                });
+                };
+                out.push(judged_char(&out, folded));
                 i += first.len_utf8();
                 changed = true;
                 continue;
@@ -1365,7 +1404,7 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
             if rest.starts_with('%') {
                 if i + 3 <= bytes.len() {
                     if let Some(c) = hex_val(&bytes[i + 1..i + 3]).and_then(printable) {
-                        out.push(c);
+                        out.push(judged_char(&out, c));
                         i += 3;
                         changed = true;
                         continue;
@@ -1413,7 +1452,7 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                         if rest[consumed..].starts_with(';') {
                             consumed += 1;
                         }
-                        out.push(c);
+                        out.push(judged_char(&out, c));
                         i += consumed;
                         changed = true;
                         continue;
@@ -1445,7 +1484,7 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                     .collect();
                 if !name.is_empty() && rest[1 + name.len()..].starts_with(';') {
                     if let Some(c) = named_entity(&name) {
-                        out.push(c);
+                        out.push(judged_char(&out, c));
                         i += 1 + name.len() + 1;
                         changed = true;
                         continue;
@@ -1464,7 +1503,7 @@ fn decode_encoded_joiners(text: &str, drop_malformed: bool) -> String {
                 let width = if rest.starts_with("\\u") { 4 } else { 2 };
                 if i + 2 + width <= bytes.len() {
                     if let Some(c) = hex_val(&bytes[i + 2..i + 2 + width]).and_then(printable) {
-                        out.push(c);
+                        out.push(judged_char(&out, c));
                         i += 2 + width;
                         changed = true;
                         continue;
@@ -2579,7 +2618,7 @@ fn redact_window(text: &str, max_chars: usize) -> (String, bool) {
             && (credential_name(word)
                 || matches!(key_segments(word).concat().as_str(), "bearer" | "basic"))
         {
-            judged.push('=');
+            judged.push('~');
             let tail = &rest[pos..];
             let scaffold = if tail.starts_with("&#x") || tail.starts_with("&#X") {
                 3
@@ -6644,6 +6683,47 @@ mod bundle_residual_tests {
         }
         assert_eq!(bounded_echo("passage&excl;west"), "passage&excl;west");
         assert!(!value_has_credential_shape("passage&excl;west"));
+        // An entity in credential position fails closed
+        // whatever character it decodes to: decoding must
+        // not launder a separator outside the glued set
+        // into a shield. Short and cap-straddling, named,
+        // numeric, and percent spellings, key and marker.
+        for entity in [
+            "&ast;", "&quest;", "&Hat;", "&grave;", "&semi;", "&lpar;", "&rpar;", "&lsqb;",
+            "&rsqb;", "&lcub;", "&rcub;", "&period;", "&comma;", "&sol;", "&apos;", "&quot;",
+            "&lt;", "&gt;", "&hyphen;", "&lowbar;", "&#42;", "&#47;", "&#39;", "%2A", "%2F", "%5E",
+        ] {
+            for shape in [
+                format!("password{entity}hunter2zz"),
+                format!("bearer{entity}hunter2zz"),
+                format!("token{entity}hunter2zz{}", "x".repeat(2000)),
+            ] {
+                assert!(!bounded_echo(&shape).contains("hunter"), "{shape:.60}");
+                assert!(
+                    !bounded_detail(&shape, 256).contains("hunter"),
+                    "{shape:.60}"
+                );
+                assert!(value_has_credential_shape(&shape), "{shape:.60}");
+                assert!(
+                    !history_line(1, "note.text", &shape).contains("hunter"),
+                    "{shape:.60}"
+                );
+                assert!(!export_with(&shape).contains("hunter"), "{shape:.60}");
+                assert!(argv_has_credentials(&[shape.clone()]), "{shape:.60}");
+            }
+        }
+        let long_joiner = format!("token\u{200b}hunter2zz{}", "x".repeat(2000));
+        assert!(!bounded_echo(&long_joiner).contains("hunter"));
+        assert!(value_has_credential_shape(&long_joiner));
+        for benign in [
+            "passage&ast;west",
+            "keyboard&sol;layout",
+            "password&ast;policy",
+            "require-password&ast;true",
+        ] {
+            assert_eq!(bounded_echo(benign), benign, "{benign:?}");
+            assert!(!value_has_credential_shape(benign), "{benign:?}");
+        }
         for benign in ["keyboard\u{00a0}author", "password\u{00a0}policy"] {
             assert!(!value_has_credential_shape(benign), "{benign:?}");
         }
