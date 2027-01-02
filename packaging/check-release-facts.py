@@ -65,9 +65,14 @@ Guards the counts that silently stale between releases:
 - Latest-release honesty: ARCHITECTURE must state the
   latest published release as the v0.2.0 unsigned
   pre-release published 2026-12-19 (macOS arm64 +
-  x86_64); a stale version, "v0.2.0 in development"
-  wording, or a missing claim fails closed, and every
-  stacked claim is checked.
+  x86_64). Judged by inversion over rendered segments,
+  not word lists: any segment mentioning a version,
+  release/version/build, unsigned/arch, or develop/
+  unreleased wording must match a pinned segment
+  exactly (whole segment, prefix included), segments
+  after the claim in its block must be pinned too, and
+  code/hidden/blockquote/link-title contexts never
+  satisfy the claim; anything else fails closed.
 - ARCHITECTURE action counts in every form ("(N actions",
   "Registry N actions", typed actions), standalone-app count
   (apps/*/app.toml minus the core Files app), and direct /
@@ -109,6 +114,7 @@ import stat
 import pathlib
 import re
 import sys
+import time
 
 
 MAX_READ_BYTES = 8 * 1024 * 1024
@@ -264,160 +270,242 @@ _CONFUSABLES = str.maketrans({
     "\u03ba": "k", "\u03bc": "u",
 })
 
-# Any of these tokens inside a latest-release claim clause
-# contradicts the canonical claim, whatever it is paired
-# with and however much filler intervenes; the canonical
-# claim contains none of them. Judging pairings instead
-# leaked the next pairing every review round.
-_CLAIM_CONTRADICTIONS = frozenset((
-    "not", "no", "never", "without", "none", "neither",
-    "nor", "cannot", "but", "other", "only", "planned",
-    "signed", "notarized", "excluded", "excludes",
-    "excluding", "omitted", "omits", "absent", "missing",
-    "removed", "dropped", "unavailable", "unsupported",
-    "withdrawn", "superseded", "unreleased",
-))
-
-_CANONICAL_CLAIM = (
+# Latest-release honesty, judged by structural inversion
+# over segments, not by vocabularies. Four review rounds
+# of finite word lists (contradiction tokens, trigger
+# synonyms, abbreviation lists, confusable letters) each
+# leaked the same-class neighbour word. So: any rendered
+# segment mentioning a version token, release/version/
+# build wording, unsigned/arch tokens, or develop/
+# unreleased wording must match a pinned segment below
+# EXACTLY (token for token, whole segment, prefix
+# included -- "It is false that <claim>" is a different
+# segment and fails), and every segment following the
+# canonical claim in its block must be pinned too (a
+# following "It was yanked." cannot negate by pronoun).
+# Anything else fails closed and a human updates the pin
+# deliberately in the same change that rewords the doc.
+# The canonical segment is the published record: latest
+# published release is the v0.2.0 unsigned pre-release
+# published 2026-12-19 (macOS arm64 + x86_64).
+_CANONICAL_SEGMENT = (
+    "latest", "published", "release", "is", "the",
     "v0.2.0", "unsigned", "pre", "release", "published",
     "2026", "12", "19", "macos", "arm64", "x86", "64")
+_PINNED_SEGMENTS = frozenset((
+    _CANONICAL_SEGMENT,
+    # Segments after the canonical claim in its paragraph.
+    ("unsigned", "unnotarized"),
+    ("historical", "2026", "12", "16", "snapshot",
+     "superseded", "not", "a", "current", "count", "528k",
+     "lines", "of", "rust", "2", "878", "tests", "green"),
+    ("the", "296", "components", "53", "280", "planning",
+     "sub", "tasks", "figure", "is", "likewise", "a",
+     "superseded", "historical", "scope", "denominator",
+     "not", "a", "current", "plan", "count", "or", "a",
+     "completion", "claim"),
+    ("windows", "runs", "on", "real", "hardware"),
+    ("macos", "runs", "in", "ci", "on", "apple",
+     "silicon"),
+    ("live", "detail"),
+    # Other triggered segments elsewhere in ARCHITECTURE.
+    ("neither", "is", "built", "by", "the", "app",
+     "build", "or", "shipped"),
+    ("build", "scripts", "no", "ui", "frameworks",
+     "webview"),
+    ("62", "in", "the", "default", "shipped", "tree",
+     "is", "named", "at", "its", "exact", "version",
+     "in", "the", "ci", "allowlist", "and", "covered",
+     "by", "in", "the", "same", "workflow"),
+    ("binary", "size", "single", "file", "small",
+     "11.8", "mib", "release", "explorer", "binary",
+     "12", "342", "232", "b"),
+    ("unsigned", "via"),
+    ("code", "signing", "store", "packaging", "license",
+     "unsigned", "builds"),
+))
+_SEGMENT_TRIGGERS = frozenset((
+    "release", "releases", "version", "versions",
+    "build", "builds", "unsigned", "arm64", "x86",
+    "unreleased"))
+_VERSION_TOKEN = re.compile(r"v\d+(?:\.\d+)+")
 
 
-def _rendered_segments(text):
-    """Token lists per rendered sentence/clause segment.
-
-    Judges what a reader sees: HTML entities decoded,
-    NFKC-folded, zero-width/format characters and soft
-    hyphens stripped, confusable letters folded, markdown
-    emphasis/hyphen/underscore treated as separators, and
-    fenced/inline code removed (a claim quoted as an
-    example is not the doc's claim). Sentence ends do not
-    split on version or abbreviation dots; table rows and
-    headings are their own segments."""
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+def _strip_nonvisible_contexts(text):
+    """Remove contexts that are not the doc's visible
+    assertion before tokenizing: fenced code (backtick
+    or tilde, closed or unclosed to EOF), indented code,
+    blockquotes, link-reference definitions, <pre>/<code>/
+    <script>/<style>/<template>/<textarea> and hidden
+    elements (hidden attribute, aria-hidden, display:none,
+    visibility:hidden; unclosed runs to EOF), inline code
+    (including an unclosed backtick to end of line),
+    images, and link destinations/titles (link text
+    stays). Remaining HTML tags are stripped with no
+    replacement, so devel<b>op</b>ment reads as the one
+    word a reader sees."""
+    out = []
+    fence = None
+    prev_blank = True
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        match = re.match(r"(`{3,}|~{3,})", stripped)
+        if fence is not None:
+            if match and match.group(1)[0] == fence[0] \
+                    and len(match.group(1)) >= len(fence):
+                fence = None
+            prev_blank = False
+            continue
+        if match:
+            fence = match.group(1)
+            prev_blank = False
+            continue
+        if stripped.startswith(">") \
+                or re.match(r"\[[^\]]+\]:", stripped):
+            prev_blank = False
+            continue
+        if (line.startswith("    ")
+                or line.startswith("\t")) and prev_blank:
+            continue
+        out.append(line)
+        prev_blank = not line.strip()
+    text = "\n".join(out)
+    text = re.sub(
+        r"<(pre|code|script|style|template|textarea)\b"
+        r"[^>]*>.*?(?:</\1\s*>|\Z)", " ", text,
+        flags=re.S | re.I)
+    text = re.sub(
+        r"<([a-z][\w-]*)\b[^>]*(?:\bhidden\b"
+        r"|aria-hidden\s*=\s*[\"']?true"
+        r"|style\s*=\s*[\"'][^\"']*"
+        r"(?:display\s*:\s*none|visibility\s*:\s*hidden))"
+        r"[^>]*>.*?(?:</\1\s*>|\Z)", " ", text,
+        flags=re.S | re.I)
+    text = re.sub(r"``.*?``", " ", text, flags=re.S)
     text = re.sub(r"`[^`]*`", " ", text)
+    text = re.sub(r"`[^`\n]*$", " ", text, flags=re.M)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\[([^\]]*)\]\[[^\]]*\]", r"\1", text)
+    return re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+
+
+def _rendered_blocks(text):
+    """Blocks (paragraphs, headings, table rows, list
+    items) of token-tuple segments, as rendered.
+
+    HTML entities decoded, NFKC-folded, format (Cf) and
+    combining-mark/variation-selector (Mn/Me) characters
+    stripped outright rather than rejoined pairwise, so
+    any number of marks inside a word still reads as
+    that word. Segments split on sentence/clause ends
+    (. ! ? ;) only; dots between digits (versions,
+    decimals) and inside initialisms (e.g., i.e.) do
+    not split -- merging segments only makes the exact
+    pin stricter -- and no abbreviation list is
+    consulted: "cf." ends its segment like any dot,
+    which is safe because judgement is per segment."""
+    text = _strip_nonvisible_contexts(text)
     text = html.unescape(html.unescape(text))
     text = unicodedata.normalize("NFKC", text).casefold()
     text = text.translate(_CONFUSABLES)
     text = "".join(
         ch for ch in text
-        if unicodedata.category(ch) != "Cf" and ch != "\u00ad")
+        if unicodedata.category(ch) not in ("Cf", "Mn", "Me"))
     text = text.replace("n't", " not")
-    # Protect dots that do not end a sentence.
     text = re.sub(r"(?<=\d)\.(?=\d)", "\x00", text)
-    text = re.sub(r"\b(e\.g|i\.e|etc|vs|approx)\.",
-                  lambda m: m.group(1).replace(".", "\x00")
-                  + "\x00", text)
-    segments = []
+    text = re.sub(r"\b(?:[a-z]\.){2,}",
+                  lambda m: m.group(0).replace(".", "\x00"),
+                  text)
+    blocks = []
     paragraph = []
+
     def flush():
-        if paragraph:
-            segments.extend(
-                re.split(r"[.!?]+", " ".join(paragraph)))
-            paragraph.clear()
+        if not paragraph:
+            return
+        segments = []
+        for part in re.split(r"[.!?;]+",
+                             " ".join(paragraph)):
+            tokens = tuple(
+                tok.replace("\x00", ".")
+                for tok in re.findall(
+                    r"[a-z0-9]+(?:\x00[0-9]+)*", part))
+            if tokens:
+                segments.append(tokens)
+        if segments:
+            blocks.append(segments)
+        paragraph.clear()
+
     for line in text.splitlines():
-        if line.lstrip().startswith(("|", "#")):
+        stripped = line.strip()
+        if not stripped:
             flush()
-            segments.append(line)
-        elif line.strip():
+        elif stripped.startswith(("#", "|")) or re.match(
+                r"(?:[-*+]|\d+[.)])\s", stripped):
+            flush()
             paragraph.append(line)
-        else:
             flush()
+        else:
+            paragraph.append(line)
     flush()
-    token_segments = []
-    for segment in segments:
-        tokens = [
-            tok.replace("\x00", ".")
-            for tok in re.findall(
-                r"[a-z0-9]+(?:\x00[0-9]+)*", segment)]
-        if tokens:
-            token_segments.append(tokens)
-    return token_segments
-
-
-def _contains_run(tokens, run):
-    run = list(run)
-    return any(tokens[i:i + len(run)] == run
-               for i in range(len(tokens) - len(run) + 1))
+    return blocks
 
 
 def latest_release_problems(root):
     """ARCHITECTURE latest-published-release claim vs the
-    published record: the v0.2.0 unsigned pre-release
-    published 2026-12-19, macOS arm64 + x86_64. It stated
-    v0.1.3 latest with v0.2.0 in development after that
-    publication. Fail closed by inversion, not by pairing
-    lists: every current-release assertion (latest/newest/
-    current/most recent ... release, in rendered text) is
-    judged as a whole clause to its sentence end, must
-    carry the canonical claim as one contiguous assertion,
-    and must contain no negation/exclusion/contradiction
-    token at all. Any sentence naming v0.2.0 with a
-    develop-stem or unreleased wording, and any other
-    sentence negating the unsigned/arch/version subject,
-    also fails. A missing claim fails."""
+    published record (see _PINNED_SEGMENTS). Single pass
+    over segments: each segment is judged once, whole,
+    against the pin set; work is linear in doc size and
+    reported problems are capped, so a segment repeating
+    a trigger thousands of times cannot flood or stall
+    the checker. A missing canonical claim fails; when
+    offending segments already explain the absence they
+    are the report (one problem per offending segment)."""
     path = root / "docs/ARCHITECTURE.md"
     if not path.exists():
         return []
-    segments = _rendered_segments(read_md_bounded(path))
     problems = []
-    claims = 0
-    for tokens in segments:
-        starts = []
-        for i, tok in enumerate(tokens):
-            if tok in ("latest", "newest", "current") or (
-                    tok == "most" and i + 1 < len(tokens)
-                    and tokens[i + 1] == "recent"):
-                if "release" in tokens[i:i + 5]:
-                    starts.append(i)
-        if starts:
-            claims += len(starts)
-            for start in starts:
-                clause = tokens[start:]
-                reasons = []
-                versions = [
-                    tok for tok in clause
-                    if re.fullmatch(r"v\d+\.\d+\.\d+", tok)]
-                if not versions or versions[0] != "v0.2.0" or \
-                        any(v != "v0.2.0" for v in versions):
-                    reasons.append("stale version")
-                if not _contains_run(clause, _CANONICAL_CLAIM):
-                    reasons.append(
-                        "canonical v0.2.0 unsigned pre-release "
-                        "published 2026-12-19 (macOS arm64 + "
-                        "x86_64) assertion missing")
-                bad = sorted(
-                    set(clause) & _CLAIM_CONTRADICTIONS)
-                if bad:
-                    reasons.append(
-                        "contradiction token(s) "
-                        + ", ".join(bad))
-                if reasons:
+    offending = 0
+    canonical_found = False
+    for block in _rendered_blocks(read_md_bounded(path)):
+        tail_judged = set()
+        for index, segment in enumerate(block):
+            if index in tail_judged:
+                continue
+            if segment == _CANONICAL_SEGMENT:
+                canonical_found = True
+                for tail_index in range(index + 1,
+                                        len(block)):
+                    tail_judged.add(tail_index)
+                    tail = block[tail_index]
+                    if tail not in _PINNED_SEGMENTS:
+                        offending += 1
+                        if len(problems) < 20:
+                            problems.append(
+                                "ARCHITECTURE segment after "
+                                "the latest-release claim is "
+                                "not pinned: "
+                                + repr(" ".join(tail)[:100]))
+                continue
+            if segment in _PINNED_SEGMENTS:
+                continue
+            if any(tok in _SEGMENT_TRIGGERS
+                   or tok.startswith("develop")
+                   or _VERSION_TOKEN.fullmatch(tok)
+                   for tok in segment):
+                offending += 1
+                if len(problems) < 20:
                     problems.append(
-                        "ARCHITECTURE latest-release claim "
-                        + "; ".join(reasons) + ": "
-                        + repr(" ".join(clause)[:100]))
-        joined = [
-            tokens[i] + tokens[i + 1]
-            for i in range(len(tokens) - 1)]
-        if "v0.2.0" in tokens and (
-                any(tok.startswith("develop")
-                    for tok in tokens + joined)
-                or "unreleased" in tokens
-                or _contains_run(
-                    tokens, ("not", "yet", "released"))):
-            problems.append(
-                "ARCHITECTURE claims v0.2.0 in development/"
-                "unreleased; the v0.2.0 unsigned pre-release "
-                "was published 2026-12-19")
-        elif not starts and set(tokens) & {
-                "unsigned", "arm64", "x86",
-                            "v0.2.0"} and \
-                set(tokens) & _CLAIM_CONTRADICTIONS:
-            problems.append(
-                "ARCHITECTURE negates the latest-release "
-                "subject: " + repr(" ".join(tokens)[:100]))
-    if not claims:
+                        "ARCHITECTURE release/version/"
+                        "build/unsigned/arch/develop "
+                        "segment is not the pinned "
+                        "canonical or historical segment: "
+                        + repr(" ".join(segment)[:100]))
+    if offending > len(problems):
+        problems.append(
+            f"ARCHITECTURE has {offending} unpinned "
+            "release segments in total (first 20 shown)")
+    if not canonical_found and not offending:
         problems.append(
             "ARCHITECTURE makes no latest published "
             "release claim (expected the v0.2.0 unsigned "
@@ -2226,7 +2314,9 @@ def self_test():
             "latest published\nrelease is still v0.1.3, "
             "v0.2.0 in development\n")
         problems = latest_release_problems(honesty)
-        assert len(problems) == 2, problems
+        # One offending segment, one problem: judgement is
+        # per segment now, not per wording category.
+        assert len(problems) == 1, problems
         (honesty / "docs/ARCHITECTURE.md").write_text(
             "no release claim here\n")
         problems = latest_release_problems(honesty)
@@ -2370,7 +2460,116 @@ def self_test():
                 "Latest release is v0.1.3.\n"):
             (honesty / "docs/ARCHITECTURE.md").write_text(mutation)
             problems = latest_release_problems(honesty)
-            assert len(problems) == 1, (mutation, problems)
+            # Segment granularity: a mutation spanning two
+            # offending segments reports both.
+            assert problems, (mutation, problems)
+        # Structural-inversion neighbours (review round 5):
+        # same-class shapes the finite vocabularies leaked.
+        # None of these words is added to any list; each
+        # segment simply is not a pinned segment, or the
+        # claim is parked where a reader does not see it
+        # as the doc's assertion.
+        for mutation in (
+                # Develop synonyms / segment-split shields.
+                correct_claim + ". v0.2.0 is unpublished.\n",
+                correct_claim + ". v0.2.0 is forthcoming.\n",
+                correct_claim
+                + ". v0.2.0 is a work in progress.\n",
+                correct_claim + ". v0.2.0 is in dev.\n",
+                correct_claim + ". v0.2.0 is unfinished.\n",
+                correct_claim + ". v0.2.0 has yet to ship.\n",
+                correct_claim + ". v0.2.0. In development.\n",
+                correct_claim
+                + "\n\n## v0.2.0\n\nIn development.\n",
+                correct_claim + ". v0.2.0 remains, cf. the "
+                "roadmap, in development.\n",
+                # Negation before the trigger, except-tails,
+                # and following-sentence negation.
+                "It is false that " + correct_claim + ".\n",
+                "Not true: " + correct_claim + ".\n",
+                "The claim that " + correct_claim
+                + " is false.\n",
+                "latest published release is anything except "
+                "the v0.2.0 unsigned pre-release published "
+                "2026-12-19 (macOS arm64 + x86_64)\n",
+                correct_claim[:-1] + "; x86_64-free)\n",
+                correct_claim[:-1] + "; lacks x86_64)\n",
+                correct_claim[:-1] + "; minus x86_64)\n",
+                correct_claim[:-1] + "; except x86_64)\n",
+                correct_claim[:-1] + "; solely arm64)\n",
+                correct_claim[:-1]
+                + "; actually notarised)\n",
+                correct_claim[:-1] + "; revoked)\n",
+                correct_claim[:-1]
+                + " and has since been replaced by an "
+                "older build)\n",
+                correct_claim + ". It was yanked.\n",
+                correct_claim
+                + ". Correction: the download is v0.1.3.\n",
+                # Rendered forms: inline HTML, stacked
+                # combining marks / variation selectors,
+                # a confusable outside the old map.
+                correct_claim
+                + ". v0.2.0 in devel<b>op</b>ment.\n",
+                correct_claim
+                + ". Lat<b>est</b> published release is "
+                "v0.1.3.\n",
+                correct_claim + ". v0.2.0 in de\u0301ve\u0301"
+                "lopment.\n",
+                correct_claim + ". v0.2.0 in de\ufe0fve\ufe0f"
+                "lopment.\n",
+                correct_claim + ". v0.2.0 in devel\u0585"
+                "pment.\n",
+                # Stacked-claim synonyms and filler shields.
+                correct_claim + ". Latest version is "
+                "v0.1.3.\n",
+                correct_claim + ". Current version is "
+                "v0.1.3.\n",
+                correct_claim + ". The present release is "
+                "v0.1.3.\n",
+                correct_claim + ". The recent release is "
+                "v0.1.3.\n",
+                correct_claim + ". The stable release is "
+                "v0.1.3.\n",
+                correct_claim + ". Latest published build "
+                "is v0.1.3.\n",
+                correct_claim + ". v0.1.3 is the latest.\n",
+                correct_claim + ". Latest: v0.1.3.\n",
+                correct_claim + ". Latest, as of today, "
+                "published release is v0.1.3.\n",
+                correct_claim + ". Release, latest "
+                "published, is v0.1.3.\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                mutation)
+            problems = latest_release_problems(honesty)
+            assert problems, mutation
+        # A correct claim parked in a non-visible context
+        # is not the doc's claim, however exact its text.
+        for parked in (
+                "~~~\n" + correct_claim + "\n~~~\n",
+                "```\n" + correct_claim + "\n",
+                "    " + correct_claim + "\n",
+                "<pre>" + correct_claim + "</pre>\n",
+                "<span hidden>" + correct_claim
+                + "</span>\n",
+                "[notes](https://example.invalid \""
+                + correct_claim + "\")\n",
+                "> " + correct_claim + "\n"):
+            (honesty / "docs/ARCHITECTURE.md").write_text(
+                parked)
+            problems = latest_release_problems(honesty)
+            assert problems, parked
+        # Perf guard: one segment repeating a trigger
+        # thousands of times is judged in a single pass
+        # (the previous per-trigger rescan was quadratic:
+        # ~46s at 8,000 repeats).
+        (honesty / "docs/ARCHITECTURE.md").write_text(
+            correct_claim + ". "
+            + "latest release " * 20000 + "is v0.1.3.\n")
+        started = time.monotonic()
+        problems = latest_release_problems(honesty)
+        elapsed = time.monotonic() - started
+        assert problems and elapsed < 5, (problems, elapsed)
         download = (
             "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
             " `crabbyfiles-linux-x86_64.zip`"
