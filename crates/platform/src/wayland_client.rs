@@ -413,7 +413,7 @@ mod op {
     pub const WM_BASE_EVENT_PING: u16 = 0;
     pub const XDG_SURFACE_DESTROY: u16 = 0;
     pub const XDG_SURFACE_GET_TOPLEVEL: u16 = 1;
-    pub const XDG_SURFACE_ACK_CONFIGURE: u16 = 3;
+    pub const XDG_SURFACE_ACK_CONFIGURE: u16 = 4;
     pub const XDG_SURFACE_EVENT_CONFIGURE: u16 = 0;
     pub const TOPLEVEL_DESTROY: u16 = 0;
     pub const TOPLEVEL_SET_TITLE: u16 = 2;
@@ -5476,6 +5476,14 @@ mod tests {
         assert_eq!(state.ti_cursor_rect, Some((101, 50, 300, 36)));
         assert!(!state.ti_enabled);
         assert_eq!(state.ti_commits, 3);
+    }
+
+    #[test]
+    fn ack_configure_is_xdg_surface_request_four() {
+        // The mock compositors match on these constants, so pin the
+        // number to xdg-shell's order: destroy, get_toplevel,
+        // get_popup, set_window_geometry, ack_configure.
+        assert_eq!(op::XDG_SURFACE_ACK_CONFIGURE, 4);
     }
 
     #[test]

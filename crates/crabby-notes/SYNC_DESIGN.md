@@ -94,3 +94,14 @@ locally for conflict naming).
   a notebook sync_id is the v2 fix if it hurts.
 - Revision history does not sync in v1 (current content only);
   syncing revisions is additive later since they are content too.
+- Saved searches do not sync in v1. They have no sync identity
+  (local ids collide across devices, names are unique per
+  library but renameable), no vector clocks or tombstones, and
+  a user-controlled display order, so carrying them needs a
+  manifest version with designed merge rules for rename vs
+  delete, same-name-different-query on two devices, and order
+  conflicts — not a record bolted onto v1, whose strict parser
+  refuses unknown records in older builds. Until then they
+  travel with whole-library markdown/ENEX export and import,
+  which restore them into a destination library without
+  overwriting same-named searches.

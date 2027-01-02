@@ -18,6 +18,36 @@
 //! attachment metadata). Import reads that front matter back, or
 //! falls back to the first `# heading` / file name as the title,
 //! so plain markdown files from anywhere import cleanly.
+//!
+//! A whole-library export ([`export_all_markdown`] and its
+//! attachment-copying form) also carries the library's saved
+//! searches in one extra file, `crabby-saved-searches.md`,
+//! whose front matter is the round-trippable record:
+//!
+//! ```text
+//! ---
+//! title: "Crabby Saved Searches"
+//! crabby_kind: "saved-searches"
+//! crabby_saved_searches_version: 1
+//! saved_search: "Release work" "#release is:pinned" 1767000000 1767000000
+//! ---
+//! ```
+//!
+//! One `saved_search:` line per search, in display order:
+//! YAML-double-quoted name and query, then created/updated
+//! epoch seconds. Folder import recognises the
+//! `crabby_kind` marker, restores the searches (fresh ids;
+//! names the destination already has are skipped and
+//! reported, never overwritten) and does not import the
+//! sidecar as a note. A marked file that is corrupt —
+//! unknown version, malformed record, duplicate or
+//! clauseless search, over the 200 cap — refuses the whole
+//! folder import before anything is inserted, matching the
+//! store loader. Exports without the sidecar (older exports,
+//! plain markdown folders, single-note/notebook/live
+//! exports, which are partial by design) import exactly as
+//! before. Saved searches are library-wide, so only the
+//! whole-library export carries them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -29,8 +59,8 @@ use crate::model::{
     ReminderRepeat, Store,
 };
 use crate::saved::{
-    saved_search_name_key, validate_saved_search_name, validate_saved_search_query, SavedSearch,
-    MAX_SAVED_SEARCHES,
+    saved_search_name_key, validate_saved_search_name, validate_saved_search_query,
+    ImportedSavedSearch, SavedSearch, MAX_SAVED_SEARCHES,
 };
 
 #[derive(Debug)]
@@ -1574,6 +1604,201 @@ fn export_note_markdown_named(note: &Note, notebook_name: Option<&str>) -> Strin
     out
 }
 
+/// File name of the saved-searches sidecar in a whole-library
+/// markdown export (suffixed `-2`, `-3`, … only when that name
+/// is already taken on disk; a note whose slug would collide
+/// is suffixed instead, so the sidecar keeps its name).
+pub const SAVED_SEARCHES_EXPORT_FILE: &str = "crabby-saved-searches.md";
+
+/// The saved-searches sidecar document (see the module docs
+/// for the format). The body is explanation only: the front
+/// matter is the authoritative record, so there is no second
+/// copy of the data to drift or be edited out of sync.
+fn export_saved_searches_markdown(store: &Store) -> String {
+    let mut out = String::from("---\n");
+    out.push_str("title: \"Crabby Saved Searches\"\n");
+    out.push_str("crabby_kind: \"saved-searches\"\n");
+    out.push_str("crabby_saved_searches_version: 1\n");
+    for saved in &store.saved_searches {
+        out.push_str(&format!(
+            "saved_search: {} {} {} {}\n",
+            yaml_quote(&saved.name),
+            yaml_quote(&saved.query),
+            saved.created_at,
+            saved.updated_at,
+        ));
+    }
+    out.push_str("---\n\n# Crabby Saved Searches\n\n");
+    out.push_str(
+        "This file carries the saved searches (smart folders) from a\n\
+         Crabby Notes library export. Importing this folder into\n\
+         Crabby Notes restores them; the `saved_search:` lines in the\n\
+         front matter above are the record (quoted name, quoted\n\
+         query, created and updated epoch seconds, in display\n\
+         order). This explanatory text is not imported as a note.\n",
+    );
+    out
+}
+
+/// Strict YAML double-quoted scalar at the start of `s`,
+/// returning the value and the remainder. Unlike
+/// [`yaml_unquote`] (lenient, for note front matter from
+/// anywhere), anything the exporter would not write — a
+/// missing closing quote, an unknown escape, a raw control
+/// character — is `None`, so a corrupt sidecar record is
+/// refused by name instead of being silently reinterpreted.
+fn parse_quoted_scalar_strict(s: &str) -> Option<(String, &str)> {
+    let inner = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, &inner[i + 1..])),
+            '\\' => match chars.next() {
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'u')) => {
+                    let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                _ => return None,
+            },
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => return None,
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// One `saved_search:` front-matter value:
+/// `"name" "query" created_epoch updated_epoch`, exactly the
+/// form [`export_saved_searches_markdown`] writes. Anything
+/// else is a corrupt record, not a search to guess at.
+fn parse_saved_search_line(value: &str) -> Result<ImportedSavedSearch> {
+    // No echo of the record: it carries a search query, and
+    // the file name the caller adds identifies it enough.
+    let bad = || fmt_err("malformed saved_search record".to_string());
+    let (name, rest) = parse_quoted_scalar_strict(value.trim()).ok_or_else(bad)?;
+    let rest = rest
+        .strip_prefix(' ')
+        .ok_or_else(bad)?
+        .trim_start_matches(' ');
+    let (query, rest) = parse_quoted_scalar_strict(rest).ok_or_else(bad)?;
+    let mut epochs = rest.split_whitespace();
+    let created_at: i64 = epochs.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+    let updated_at: i64 = epochs.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+    if epochs.next().is_some()
+        || !valid_reminder_at(created_at)
+        || !valid_reminder_at(updated_at)
+        || updated_at < created_at
+    {
+        return Err(bad());
+    }
+    Ok(ImportedSavedSearch {
+        name,
+        query,
+        created_at: Some(created_at),
+        updated_at: Some(updated_at),
+    })
+}
+
+/// The front-matter block of a markdown document, using the
+/// same boundaries [`parse_imported_markdown`] recognises, or
+/// `None` for plain markdown without one.
+fn front_matter_block(text: &str) -> Option<&str> {
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))?;
+    let end = rest.find("\n---")?;
+    Some(&rest[..end])
+}
+
+/// If `text` is a saved-searches sidecar (it carries the
+/// `crabby_kind: "saved-searches"` marker), its records; a
+/// marked but corrupt sidecar is an error, never a note.
+/// `None` means an ordinary markdown file. The marker is
+/// reserved: a hand-written note claiming it must carry a
+/// valid sidecar record set or the import refuses it by
+/// name, rather than importing half-understood data.
+fn parse_saved_searches_sidecar(text: &str) -> Option<Result<Vec<ImportedSavedSearch>>> {
+    let front = front_matter_block(text)?;
+    // First pass: only the marker makes this a sidecar. An
+    // ordinary note that happens to carry `saved_search:` or
+    // version keys as unknown front matter imports as a note,
+    // exactly as before this format existed.
+    let marked = front.lines().any(|line| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            key.trim() == "crabby_kind" && yaml_unquote(value.trim()) == "saved-searches"
+        })
+    });
+    if !marked {
+        return None;
+    }
+    let mut version: Option<String> = None;
+    let mut records: Vec<ImportedSavedSearch> = Vec::new();
+    for line in front.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "crabby_kind" => {
+                if yaml_unquote(value) != "saved-searches" {
+                    return Some(Err(fmt_err(
+                        "saved-searches sidecar has a conflicting crabby_kind",
+                    )));
+                }
+            }
+            "crabby_saved_searches_version" => {
+                if version.is_some() {
+                    return Some(Err(fmt_err(
+                        "saved-searches sidecar has duplicate version records",
+                    )));
+                }
+                version = Some(yaml_unquote(value));
+            }
+            "saved_search" => {
+                if records.len() >= MAX_SAVED_SEARCHES {
+                    return Some(Err(fmt_err(format!(
+                        "saved-searches sidecar has more than {MAX_SAVED_SEARCHES} records"
+                    ))));
+                }
+                match parse_saved_search_line(value) {
+                    Ok(record) => records.push(record),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            _ => {}
+        }
+    }
+    match version.as_deref() {
+        Some("1") => {}
+        Some(other) => {
+            return Some(Err(fmt_err(format!(
+                "unsupported crabby_saved_searches_version {other:?}",
+                other = crate::bounded::bounded_echo(other)
+            ))));
+        }
+        None => {
+            return Some(Err(fmt_err(
+                "saved-searches sidecar is missing crabby_saved_searches_version",
+            )));
+        }
+    }
+    if records.is_empty() {
+        return Some(Err(fmt_err(
+            "saved-searches sidecar carries no saved_search records",
+        )));
+    }
+    Some(Ok(records))
+}
+
 /// Parsed import result, ready to insert into a store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedNote {
@@ -2077,6 +2302,19 @@ fn write_markdown_export(
 ) -> Result<PathBuf> {
     let base = slugify(note.display_title());
     let bytes = export_note_markdown_named(note, notebook_name);
+    write_export_file(dir, used, &base, bytes.as_bytes())
+}
+
+/// Write `bytes` into `dir` as `<base>.md`, suffixing `-2`,
+/// `-3`, … past names used in this run and anything already
+/// on disk, under the same private/never-overwrite rules as
+/// [`write_markdown_export`].
+fn write_export_file(
+    dir: &Path,
+    used: &mut HashSet<String>,
+    base: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
     let mut n = 1u64;
     loop {
         let name = if n == 1 {
@@ -2089,7 +2327,7 @@ fn write_markdown_export(
             continue;
         }
         let path = dir.join(&name);
-        match write_new_private(&path, bytes.as_bytes()) {
+        match write_new_private(&path, bytes) {
             Ok(()) => return Ok(path),
             Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 continue;
@@ -2136,12 +2374,21 @@ fn export_notes_markdown<'a>(
 /// files copied alongside them, and the attachment paths that
 /// could not be copied (missing on disk, or an unsafe recorded
 /// path). Missing attachments never abort the export — the notes
-/// still export and the caller reports the gap honestly.
+/// still export and the caller reports the gap honestly. A
+/// whole-library export also writes the saved-searches sidecar
+/// (see the module docs) when the library has any: its path and
+/// record count are reported separately so it is never counted
+/// as a note.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportReport {
     pub notes: Vec<PathBuf>,
     pub attachments_copied: Vec<PathBuf>,
     pub attachments_missing: Vec<String>,
+    /// Saved searches carried by the sidecar file (0 when the
+    /// library has none, or for a partial notebook export).
+    pub saved_searches: usize,
+    /// The sidecar file actually written, when any.
+    pub saved_searches_file: Option<PathBuf>,
 }
 
 /// A recorded attachment path is only ever copied when it is a
@@ -2248,7 +2495,11 @@ fn copy_attachment_export(root: &Path, dir: &Path, rel: &Path) -> bool {
 }
 
 /// Export every non-trashed note to `<dir>/<slug>.md`, suffixing
-/// `-2`, `-3`, … on slug collisions. Returns the written paths.
+/// `-2`, `-3`, … on slug collisions, plus the saved-searches
+/// sidecar when the library has any (see the module docs).
+/// Returns the written note paths; use
+/// [`export_all_markdown_with_attachments`] for the sidecar
+/// path and count.
 pub fn export_all_markdown(store: &Store, dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(export_all_markdown_with_attachments(store, dir, None)?.notes)
 }
@@ -2271,6 +2522,7 @@ pub fn export_all_markdown_with_attachments(
         dir,
         store.notes.iter().filter(|n| !n.trashed),
         source_root,
+        true,
     )
 }
 
@@ -2284,10 +2536,48 @@ fn export_notes_with_attachments<'a>(
     dir: &Path,
     notes: impl Iterator<Item = &'a Note>,
     source_root: Option<&Path>,
+    // Whole-library exports carry the library-wide saved
+    // searches; a notebook export is partial by design and
+    // does not (its searches would point at notes that did
+    // not travel).
+    include_saved_searches: bool,
 ) -> Result<ExportReport> {
+    if include_saved_searches && !store.saved_searches.is_empty() {
+        // Never write a sidecar import would refuse: a
+        // hostile in-memory store (records pushed past the
+        // model verbs) with a duplicate, clauseless or
+        // over-cap search fails the export up front, before
+        // any file is written, instead of producing a folder
+        // that cannot be re-imported. Length judged before
+        // cloning every record, matching the ENEX side.
+        if store.saved_searches.len() > MAX_SAVED_SEARCHES {
+            return Err(fmt_err(format!(
+                "saved searches: library already has {MAX_SAVED_SEARCHES} saved searches; nothing exported"
+            )));
+        }
+        let records: Vec<ImportedSavedSearch> = store
+            .saved_searches
+            .iter()
+            .map(|s| ImportedSavedSearch {
+                name: s.name.clone(),
+                query: s.query.clone(),
+                created_at: Some(s.created_at),
+                updated_at: Some(s.updated_at),
+            })
+            .collect();
+        Store::new()
+            .validate_imported_saved_searches(&records)
+            .map_err(|e| fmt_err(format!("saved searches: {e}; nothing exported")))?;
+    }
     std::fs::create_dir_all(dir)?;
     let mut report = ExportReport::default();
     let mut used: HashSet<String> = HashSet::new();
+    if include_saved_searches && !store.saved_searches.is_empty() {
+        // Reserve the sidecar name first: a note titled
+        // "Crabby Saved Searches" suffixes, the sidecar does
+        // not (unless the name is already taken on disk).
+        used.insert(SAVED_SEARCHES_EXPORT_FILE.to_string());
+    }
     let mut copied: HashSet<PathBuf> = HashSet::new();
     let mut attachment_count = 0usize;
     let mut attachment_total_bytes = 0u64;
@@ -2335,6 +2625,19 @@ fn export_notes_with_attachments<'a>(
                 report.attachments_missing.push(att.relative_path.clone());
             }
         }
+    }
+    if include_saved_searches && !store.saved_searches.is_empty() {
+        // Release the reservation so the sidecar itself can
+        // claim the name; a name already taken on disk still
+        // suffixes via write_export_file, never overwrites.
+        used.remove(SAVED_SEARCHES_EXPORT_FILE);
+        let bytes = export_saved_searches_markdown(store);
+        let base = SAVED_SEARCHES_EXPORT_FILE
+            .strip_suffix(".md")
+            .unwrap_or(SAVED_SEARCHES_EXPORT_FILE);
+        report.saved_searches_file =
+            Some(write_export_file(dir, &mut used, base, bytes.as_bytes())?);
+        report.saved_searches = store.saved_searches.len();
     }
     Ok(report)
 }
@@ -2397,6 +2700,7 @@ pub fn export_notebook_markdown_with_attachments(
             .iter()
             .filter(|n| n.notebook_id == Some(notebook_id) && !n.trashed && !n.archived),
         source_root,
+        false,
     )
 }
 
@@ -2489,7 +2793,61 @@ fn import_fallback_title(path: &Path) -> String {
 /// mutated the store (and copied attachment files) and only
 /// the subsequent save refused, leaving an unsavable in-memory
 /// library. Nothing is inserted or copied when this errors.
-fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
+/// Read and parse every import file before anything is
+/// inserted: ordinary files become notes, a saved-searches
+/// sidecar (see the module docs) becomes saved-search
+/// records and never a note. A corrupt sidecar refuses the
+/// whole folder here, named by file, so no note is imported
+/// from a folder whose saved searches cannot be restored.
+fn parse_import_folder(files: &[PathBuf]) -> Result<(Vec<ImportedNote>, Vec<ImportedSavedSearch>)> {
+    let mut parsed = Vec::with_capacity(files.len());
+    let mut saved: Vec<ImportedSavedSearch> = Vec::new();
+    for path in files {
+        let text = read_import_markdown(path)?;
+        match parse_saved_searches_sidecar(&text) {
+            Some(Ok(records)) => {
+                // Aggregate cap judged before extending, not
+                // after: each sidecar is individually capped
+                // at MAX_SAVED_SEARCHES, but a folder may
+                // carry thousands of marked files, so judging
+                // only in check_import_fits would materialise
+                // every record before refusing. The running
+                // total never passes the cap, and the one
+                // file being judged is itself capped, so
+                // allocation stays within cap + one sidecar.
+                if saved.len() + records.len() > MAX_SAVED_SEARCHES {
+                    return Err(fmt_err(format!(
+                        "saved searches in {}: more than {MAX_SAVED_SEARCHES} saved searches across sidecar files; nothing imported",
+                        path.display()
+                    )));
+                }
+                saved.extend(records);
+            }
+            Some(Err(e)) => {
+                return Err(fmt_err(format!(
+                    "saved searches in {}: {e}; nothing imported",
+                    path.display()
+                )));
+            }
+            None => parsed.push(parse_imported_markdown(&text, &import_fallback_title(path))),
+        }
+    }
+    Ok((parsed, saved))
+}
+
+fn check_import_fits(
+    store: &Store,
+    parsed: &[ImportedNote],
+    saved: &[ImportedSavedSearch],
+) -> Result<()> {
+    // Saved searches judged by the store-loader rules up
+    // front (unique names within the export, clause-bearing
+    // bounded queries, sane timestamps, 200 cap counting
+    // only additions): a corrupt batch refuses the whole
+    // folder, nothing imported.
+    store
+        .validate_imported_saved_searches(saved)
+        .map_err(|e| fmt_err(format!("saved searches: {e}; nothing imported")))?;
     if store.notes.len() + parsed.len() > MAX_NOTES {
         return Err(fmt_err(format!(
             "import of {} notes would exceed the {MAX_NOTES}-note store cap; nothing imported",
@@ -2548,6 +2906,14 @@ fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
         foundation::text::escaped_field_len(s)
     }
     let mut projected = serialize_store(store).len() as u64;
+    for record in saved {
+        projected += 64 + escaped_len(&record.name) as u64 + escaped_len(&record.query) as u64;
+    }
+    if projected > MAX_STORE_BYTES {
+        return Err(fmt_err(format!(
+            "import would exceed the {MAX_STORE_BYTES}-byte store cap; nothing imported"
+        )));
+    }
     for imported in parsed {
         projected += 512
             + escaped_len(&imported.title) as u64
@@ -2567,21 +2933,27 @@ fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
     Ok(())
 }
 
+/// Import a markdown folder, restoring any saved-searches
+/// sidecar it carries (names the library already has are
+/// skipped, never overwritten). Returns the imported note
+/// ids; use [`import_markdown_dir_with_attachments`] for the
+/// saved-search counts.
 pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Vec<Id>> {
     let files = collect_import_files(dir)?;
     // Read everything before inserting anything, so a read/cap
     // error cannot leave a half-imported folder behind.
-    let mut parsed = Vec::with_capacity(files.len());
-    for path in &files {
-        let text = read_import_markdown(path)?;
-        parsed.push(parse_imported_markdown(&text, &import_fallback_title(path)));
-    }
-    check_import_fits(store, &parsed)?;
+    let (parsed, saved) = parse_import_folder(&files)?;
+    check_import_fits(store, &parsed, &saved)?;
     let mut indexes = ImportIndexes::new(store);
     let mut ids = Vec::new();
     for imported in parsed {
         ids.push(import_into_indexed(store, imported, now, &mut indexes));
     }
+    // Preflighted above, so this cannot refuse; the error is
+    // still propagated rather than swallowed.
+    store
+        .import_saved_searches(&saved, now)
+        .map_err(|e| fmt_err(format!("saved searches: {e}")))?;
     Ok(ids)
 }
 
@@ -2596,6 +2968,13 @@ pub struct ImportReport {
     /// overwritten). The note still imports; its attachment
     /// record stays, hashless, so the audit can flag it.
     pub attachments_missing: Vec<String>,
+    /// Saved searches restored from a sidecar in the folder.
+    pub saved_searches_imported: usize,
+    /// Sidecar names skipped because the library already has
+    /// a saved search with that name (the existing query is
+    /// kept; callers report these so a differing exported
+    /// query is a named loss, not a silent one).
+    pub saved_searches_skipped: Vec<String>,
 }
 
 /// Read `root/rel` only if every component below `root` is a
@@ -2704,12 +3083,8 @@ pub fn import_markdown_dir_with_attachments(
     now: i64,
 ) -> Result<ImportReport> {
     let files = collect_import_files(dir)?;
-    let mut parsed = Vec::with_capacity(files.len());
-    for path in &files {
-        let text = read_import_markdown(path)?;
-        parsed.push(parse_imported_markdown(&text, &import_fallback_title(path)));
-    }
-    check_import_fits(store, &parsed)?;
+    let (parsed, saved) = parse_import_folder(&files)?;
+    check_import_fits(store, &parsed, &saved)?;
     let mut report = ImportReport::default();
     let mut done: HashSet<PathBuf> = HashSet::new();
     let mut attachment_count = 0usize;
@@ -2769,6 +3144,13 @@ pub fn import_markdown_dir_with_attachments(
             }
         }
     }
+    // Preflighted in check_import_fits, so this cannot
+    // refuse; propagate rather than swallow if it ever did.
+    let outcome = store
+        .import_saved_searches(&saved, now)
+        .map_err(|e| fmt_err(format!("saved searches: {e}")))?;
+    report.saved_searches_imported = outcome.imported_ids.len();
+    report.saved_searches_skipped = outcome.skipped_existing;
     Ok(report)
 }
 
@@ -3343,6 +3725,302 @@ mod tests {
         assert_eq!(ids.len(), written.len());
         assert!(fresh.notes.iter().any(|n| n.pinned));
         assert!(fresh.notebooks.iter().any(|n| n.name == "Personal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_searches_travel_with_markdown_export_and_import() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-saved-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::new();
+        // A note whose slug collides with the sidecar name:
+        // the note suffixes, the sidecar keeps its name.
+        store.create_note("Crabby Saved Searches", "ordinary note\n", None, 1_000);
+        store.create_note("Release plan", "ship it\n", None, 1_000);
+        store
+            .create_saved_search("Release \"work\" \\ queue", "#release is:pinned", 1_100)
+            .unwrap();
+        store
+            .create_saved_search("Open checklists", "has:incomplete-checklist -draft", 1_200)
+            .unwrap();
+        let report = export_all_markdown_with_attachments(&store, &dir, None).unwrap();
+        assert_eq!(report.notes.len(), 2);
+        assert_eq!(report.saved_searches, 2);
+        let sidecar = report.saved_searches_file.clone().unwrap();
+        assert!(sidecar.ends_with(SAVED_SEARCHES_EXPORT_FILE), "{sidecar:?}");
+        assert!(report
+            .notes
+            .iter()
+            .any(|p| p.ends_with("crabby-saved-searches-2.md")));
+
+        // Round-trip into a fresh library: order, name, query
+        // and timestamps survive; the sidecar is not a note.
+        let mut fresh = Store::new();
+        let imported =
+            import_markdown_dir_with_attachments(&mut fresh, &dir, &dir.join("dest"), 9_999)
+                .unwrap();
+        assert_eq!(imported.note_ids.len(), 2);
+        assert_eq!(imported.saved_searches_imported, 2);
+        assert!(imported.saved_searches_skipped.is_empty());
+        assert_eq!(fresh.notes.len(), 2, "sidecar not imported as a note");
+        let restored: Vec<(&str, &str, i64, i64)> = fresh
+            .saved_searches
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.query.as_str(),
+                    s.created_at,
+                    s.updated_at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            restored,
+            vec![
+                (
+                    "Release \"work\" \\ queue",
+                    "#release is:pinned",
+                    1_100,
+                    1_100
+                ),
+                (
+                    "Open checklists",
+                    "has:incomplete-checklist -draft",
+                    1_200,
+                    1_200
+                ),
+            ]
+        );
+        // The restored library saves and reloads (loader rules).
+        assert_eq!(deserialize_store(&serialize_store(&fresh)).unwrap(), fresh);
+
+        // Re-import into the same library: notes duplicate
+        // (existing convention), saved searches are skipped
+        // by name and reported, never overwritten.
+        let again =
+            import_markdown_dir_with_attachments(&mut fresh, &dir, &dir.join("dest"), 9_999)
+                .unwrap();
+        assert_eq!(again.saved_searches_imported, 0);
+        assert_eq!(again.saved_searches_skipped.len(), 2);
+        assert_eq!(fresh.saved_searches.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_saved_search_sidecar_corrupt_variants_refuse_whole_import() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-saved-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sidecar = |records: &str| {
+            format!(
+                "---\ntitle: \"Crabby Saved Searches\"\ncrabby_kind: \"saved-searches\"\ncrabby_saved_searches_version: 1\n{records}---\n\n# Crabby Saved Searches\n"
+            )
+        };
+        let cases: Vec<(&str, String)> = vec![
+            // Duplicate names within the export (case-insensitive).
+            (
+                "duplicate",
+                sidecar(
+                    "saved_search: \"Work\" \"#work\" 100 100\nsaved_search: \"work\" \"#home\" 100 100\n",
+                ),
+            ),
+            // Clauseless query.
+            ("clauseless", sidecar("saved_search: \"Empty\" \"-\" 100 100\n")),
+            // Malformed record (unquoted query).
+            ("malformed", sidecar("saved_search: \"Work\" #work 100 100\n")),
+            // Reversed timestamps.
+            ("reversed", sidecar("saved_search: \"Work\" \"#work\" 200 100\n")),
+            // Unknown version.
+            (
+                "version",
+                sidecar("saved_search: \"Work\" \"#work\" 100 100\n")
+                    .replace("version: 1", "version: 2"),
+            ),
+            // Marker with no records.
+            ("empty", sidecar("")),
+        ];
+        for (name, text) in cases {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("note.md"), "# Ordinary\n\nbody\n").unwrap();
+            std::fs::write(dir.join(SAVED_SEARCHES_EXPORT_FILE), text).unwrap();
+            let mut store = Store::new();
+            let err = import_markdown_dir(&mut store, &dir, 9_999).unwrap_err();
+            assert!(
+                store.notes.is_empty() && store.saved_searches.is_empty(),
+                "{name}: nothing imported on corrupt sidecar: {err}"
+            );
+        }
+        // Over the 200 cap in one sidecar.
+        let dir = root.join("cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut records = String::new();
+        for i in 0..=MAX_SAVED_SEARCHES {
+            records.push_str(&format!("saved_search: \"s{i}\" \"x\" 100 100\n"));
+        }
+        std::fs::write(dir.join(SAVED_SEARCHES_EXPORT_FILE), sidecar(&records)).unwrap();
+        let mut store = Store::new();
+        assert!(import_markdown_dir(&mut store, &dir, 9_999).is_err());
+        assert!(store.saved_searches.is_empty());
+        // Cap against the destination: 199 existing + 2 new
+        // refuses the whole folder, notes included.
+        let dir = root.join("dest-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "# Ordinary\n\nbody\n").unwrap();
+        std::fs::write(
+            dir.join(SAVED_SEARCHES_EXPORT_FILE),
+            sidecar(
+                "saved_search: \"New one\" \"#a\" 100 100\nsaved_search: \"New two\" \"#b\" 100 100\n",
+            ),
+        )
+        .unwrap();
+        let mut store = Store::new();
+        for i in 0..MAX_SAVED_SEARCHES - 1 {
+            store
+                .create_saved_search(&format!("s{i}"), "x", 100)
+                .unwrap();
+        }
+        assert!(import_markdown_dir(&mut store, &dir, 9_999).is_err());
+        assert!(store.notes.is_empty(), "notes not imported either");
+        assert_eq!(store.saved_searches.len(), MAX_SAVED_SEARCHES - 1);
+        // Export side: a hostile in-memory store whose saved
+        // searches import would refuse fails the export up
+        // front instead of writing an un-importable folder.
+        let mut hostile = Store::new();
+        hostile.create_note("Note", "x\n", None, 100);
+        hostile.saved_searches.push(SavedSearch {
+            id: 99,
+            name: "Empty".into(),
+            query: "-".into(),
+            created_at: 100,
+            updated_at: 100,
+        });
+        let export_dir = root.join("hostile-export");
+        assert!(export_all_markdown(&hostile, &export_dir).is_err());
+        assert!(!export_dir.exists(), "nothing written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markdown_saved_search_aggregate_cap_refuses_across_sidecars() {
+        // The 200 cap is aggregate across every marked file
+        // in the folder, judged while accumulating: two
+        // individually legal sidecars whose combined records
+        // pass the cap refuse the whole folder, named by the
+        // file that crossed it, with nothing imported.
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-saved-agg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sidecar = |prefix: &str, count: usize| {
+            let mut records = String::new();
+            for i in 0..count {
+                records.push_str(&format!("saved_search: \"{prefix}{i}\" \"x\" 100 100\n"));
+            }
+            format!(
+                "---\ntitle: \"Crabby Saved Searches\"\ncrabby_kind: \"saved-searches\"\ncrabby_saved_searches_version: 1\n{records}---\n\n# Crabby Saved Searches\n"
+            )
+        };
+        // 150 + 51: each file under the per-file cap.
+        let dir = root.join("over");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "# Ordinary\n\nbody\n").unwrap();
+        std::fs::write(dir.join("a-sidecar.md"), sidecar("a", 150)).unwrap();
+        std::fs::write(dir.join("b-sidecar.md"), sidecar("b", 51)).unwrap();
+        let mut store = Store::new();
+        let err = import_markdown_dir(&mut store, &dir, 9_999).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("b-sidecar.md"), "{err}");
+        assert!(err.contains("across sidecar files"), "{err}");
+        assert!(err.contains("nothing imported"), "{err}");
+        assert!(store.notes.is_empty() && store.saved_searches.is_empty());
+        // Many full sidecars refuse at the second file, not
+        // after materialising all of them: the error names
+        // sidecar-01, so accumulation stopped there.
+        let dir = root.join("many");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..10 {
+            std::fs::write(
+                dir.join(format!("sidecar-{f:02}.md")),
+                sidecar(&format!("f{f}s"), MAX_SAVED_SEARCHES),
+            )
+            .unwrap();
+        }
+        let mut store = Store::new();
+        let err = import_markdown_dir(&mut store, &dir, 9_999)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sidecar-01.md"), "{err}");
+        assert!(store.saved_searches.is_empty());
+        // Exactly at the cap across two sidecars still
+        // imports every record, in file order.
+        let dir = root.join("at-cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a-sidecar.md"), sidecar("a", 100)).unwrap();
+        std::fs::write(dir.join("b-sidecar.md"), sidecar("b", 100)).unwrap();
+        let mut store = Store::new();
+        let ids = import_markdown_dir(&mut store, &dir, 9_999).unwrap();
+        assert!(ids.is_empty(), "sidecars are not notes");
+        assert_eq!(store.saved_searches.len(), MAX_SAVED_SEARCHES);
+        assert_eq!(store.saved_searches[0].name, "a0");
+        assert_eq!(store.saved_searches[MAX_SAVED_SEARCHES - 1].name, "b99");
+        // Export side: an over-cap hostile in-memory store
+        // refuses before writing anything.
+        let mut hostile = Store::new();
+        for i in 0..=MAX_SAVED_SEARCHES {
+            hostile.saved_searches.push(SavedSearch {
+                id: (i + 1) as Id,
+                name: format!("s{i}"),
+                query: "x".into(),
+                created_at: 100,
+                updated_at: 100,
+            });
+        }
+        let export_dir = root.join("hostile-over-cap");
+        assert!(export_all_markdown(&hostile, &export_dir).is_err());
+        assert!(!export_dir.exists(), "nothing written");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_markdown_without_sidecar_imports_as_before() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notes-saved-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pre-sidecar export shape, plus an ordinary note
+        // that merely mentions saved_search in front matter:
+        // both import as notes, no searches restored.
+        std::fs::write(
+            dir.join("old.md"),
+            "---\ntitle: \"Old export\"\npinned: false\narchived: false\ncreated_at: 100\nupdated_at: 100\n---\n\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mention.md"),
+            "---\ntitle: \"Mention\"\nsaved_search: \"not a sidecar\"\n---\n\nbody\n",
+        )
+        .unwrap();
+        let mut store = Store::new();
+        let report =
+            import_markdown_dir_with_attachments(&mut store, &dir, &dir.join("dest"), 9_999)
+                .unwrap();
+        assert_eq!(report.note_ids.len(), 2);
+        assert_eq!(report.saved_searches_imported, 0);
+        assert!(store.saved_searches.is_empty());
+        // Partial exports do not carry the library-wide
+        // searches: notebook export writes no sidecar.
+        let nb = store.create_notebook("Work", 0x2f6fed);
+        store.create_note("Filed", "x\n", Some(nb), 100);
+        store
+            .create_saved_search("Work search", "#work", 100)
+            .unwrap();
+        let nb_dir = dir.join("nb-export");
+        let report = export_notebook_markdown_with_attachments(&store, nb, &nb_dir, None).unwrap();
+        assert_eq!(report.saved_searches, 0);
+        assert!(report.saved_searches_file.is_none());
+        assert!(!nb_dir.join(SAVED_SEARCHES_EXPORT_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4145,7 +4823,7 @@ mod tests {
             .collect();
         store.next_id = MAX_NOTES as u64 + 1;
         let parsed = vec![parse_imported_markdown("# One more\n", "one")];
-        assert!(check_import_fits(&store, &parsed).is_err());
+        assert!(check_import_fits(&store, &parsed, &[]).is_err());
         assert_eq!(store.notes.len(), MAX_NOTES);
     }
 
@@ -4247,10 +4925,10 @@ mod tests {
         assert_eq!(store.notebooks.len(), MAX_NOTEBOOKS);
         let mut existing = parse_imported_markdown("# One\n", "one");
         existing.notebook_name = Some("WORK".into());
-        assert!(check_import_fits(&store, &[existing]).is_ok());
+        assert!(check_import_fits(&store, &[existing], &[]).is_ok());
         let mut fresh = parse_imported_markdown("# Two\n", "two");
         fresh.notebook_name = Some("Brand New".into());
-        assert!(check_import_fits(&store, &[fresh]).is_err());
+        assert!(check_import_fits(&store, &[fresh], &[]).is_err());
     }
 
     #[test]

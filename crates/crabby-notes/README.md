@@ -80,8 +80,23 @@ not an image or emoji.
   to the 8 KiB the search parser honours, and a query with no
   clauses is refused. Saved searches persist in the store
   file (`saved-search` records; older v2 files load with
-  none) and are exposed to agents (below). They are not part
-  of markdown/ENEX export or folder sync, which carry notes.
+  none) and are exposed to agents (below). They travel with
+  whole-library export: markdown export-all writes a
+  `crabby-saved-searches.md` sidecar (front-matter
+  `saved_search:` records, display order) and ENEX export
+  carries them in a "Crabby Saved Searches" marker note
+  (readable ENML list plus a `crabby-saved-searches`
+  extension element); importing either restores them with
+  fresh ids, skipping (and reporting) names the destination
+  already has instead of overwriting, and a corrupt,
+  duplicate, clauseless or over-cap record set refuses the
+  whole import. Single-note/notebook/live markdown exports
+  are partial and do not carry them. Folder sync does not
+  carry them yet: the v1 manifest has no saved-search
+  identity, clocks or tombstones, and older builds refuse
+  unknown manifest records, so syncing them needs a manifest
+  version with designed rename/delete/order merge rules
+  (see `SYNC_DESIGN.md`).
 - Organize chip (Ctrl+O) opens the organize inspector: list
   sort order (recently edited/created, title A-Z, longest;
   pinned always first, current order shown in the list header),
@@ -209,7 +224,11 @@ not an image or emoji.
 - `saved` — saved searches / smart folders: named persisted
   queries with live counts, shared validation for GUI, agent
   and store loader (unique names, clause-bearing queries,
-  caps), display-order move/duplicate.
+  caps), display-order move/duplicate, and the shared
+  atomic import restore used by markdown/ENEX import
+  (existing names skipped and reported, corrupt batches
+  insert nothing; importing never runs a query, so it
+  cannot become a body oracle).
 - `persist` — strict line-oriented store format (v2, with
   revision records, exact per-tag records, validated
   revision-attachment records and optional validated
@@ -223,6 +242,11 @@ not an image or emoji.
   also accepts plain markdown (first `# heading` or file name
   as title), single-note and whole-directory, with folder
   entry/file/byte caps and symlinked markdown refused.
+  Whole-library markdown export adds the
+  `crabby-saved-searches.md` sidecar; folder import restores
+  it (never as a note) and refuses a corrupt sidecar before
+  importing anything. ENEX export/import (`enex`) carries
+  saved searches in its marker note the same way.
 - `transport` — folder sync transport: manifest + content-
   addressed, hash-verified note blobs + best-effort attachment
   copies in any directory (local/USB/replicated folder);
